@@ -155,9 +155,9 @@ def enrich(items):
     for i in items:
         if "source_urls" not in i:
             i["source_urls"] = re.findall(r"https?://[^\s<>]+", i.get("content") or "")
-        if "tags" in i:
+        if "tags" in i and "artist_urls" in i:
             continue
-        i["tags"] = []
+        i["tags"] = []; i.setdefault("artist", ""); i.setdefault("artist_urls", [])
         for url in i["source_urls"]:
             m = re.search(r"danbooru\.donmai\.us/posts/(\d+)", url)
             if not m:
@@ -169,6 +169,19 @@ def enrich(items):
                 data = json.loads(urllib.request.urlopen(req, timeout=30).read())
                 i["tags"] = (data.get("tag_string") or "").split()
                 i["danbooru_id"] = data.get("id")
+                i["artist"] = (data.get("tag_string_artist") or "").split()[0] if data.get("tag_string_artist") else ""
+                i["artist_urls"] = []
+                if i["artist"]:
+                    import urllib.parse
+                    q = urllib.parse.quote(i["artist"])
+                    req2 = urllib.request.Request(
+                        f"https://danbooru.donmai.us/artists.json?search[name]={q}",
+                        headers={"User-Agent": "discord-gallery/0.2"})
+                    artists = json.loads(urllib.request.urlopen(req2, timeout=30).read())
+                    for a in artists:
+                        for u in a.get("urls") or []:
+                            if not u.get("is_deleted"):
+                                i["artist_urls"].append(u["url"])
                 time.sleep(0.5)
             except Exception as e:
                 print(f"  danbooru tags skip {m.group(1)}: {e}", flush=True)
@@ -229,7 +242,7 @@ small{{color:#9aa4b5}}
 .card{{cursor:pointer}}
 #detail{{position:fixed;inset:0;z-index:40;background:#0f1117;overflow-y:auto;display:none}}
 #detail.open{{display:block}}
-.detail-wrap{{max-width:1400px;margin:0 auto;padding:20px;display:grid;grid-template-columns:1fr 360px;gap:24px}}
+.detail-wrap{{max-width:1280px;margin:0 auto;padding:32px 48px;display:grid;grid-template-columns:1fr 360px;gap:24px}}
 @media(max-width:900px){{.detail-wrap{{grid-template-columns:1fr}}}}
 .detail-media img,.detail-media video{{width:100%;border-radius:12px}}
 .panel{{background:#171a21;border:1px solid #22262f;border-radius:14px;padding:16px;margin-bottom:16px}}
@@ -241,6 +254,14 @@ small{{color:#9aa4b5}}
 #detail-close{{position:sticky;top:16px;float:right;background:#262c39;color:#fff;border:none;border-radius:8px;padding:8px 16px;cursor:pointer;z-index:5}}
 .related{{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}}
 .related img{{width:100%;height:110px;object-fit:cover;border-radius:8px;cursor:pointer}}
+.detail-media img{{cursor:zoom-in}}
+#lightbox{{position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.82);display:none;align-items:center;justify-content:center}}
+#lightbox.open{{display:flex}}
+#lightbox img{{max-width:94vw;max-height:94vh;object-fit:contain}}
+#lightbox-close{{position:absolute;top:16px;right:16px;background:#000;color:#fff;border:none;border-radius:50%;width:40px;height:40px;font-size:18px;cursor:pointer}}
+.sns-row{{display:flex;flex-wrap:wrap;gap:8px}}
+.sns-link{{background:#262c39;color:#e6e9f0;text-decoration:none;border-radius:8px;padding:6px 12px;font-size:13px}}
+.sns-link:hover{{background:#2f4a73}}
 </style></head><body>
 <header>
 <button id="burger" aria-label="menu">&#9776;</button>
@@ -263,10 +284,13 @@ small{{color:#9aa4b5}}
 <div class="detail-media" id="detail-media"></div>
 <div>
 <div class="panel" id="detail-meta"></div>
-<div class="panel"><h3>ソース / SNSリンク</h3><div id="detail-sources"></div></div>
+<div class="panel"><h3>投稿者のSNS</h3><div class="sns-row" id="detail-sns"></div></div>
+<div class="panel"><h3>ソースリンク</h3><div id="detail-sources"></div></div>
 <div class="panel"><h3>タグ (Danbooru)</h3><div id="detail-tags"></div></div>
+<div class="panel"><h3 id="detail-works-title">作品一覧</h3><div class="related" id="detail-works"></div></div>
 <div class="panel"><h3>関連作品（同じチャンネル）</h3><div class="related" id="detail-related"></div></div>
 </div></div></div>
+<div id="lightbox"><button id="lightbox-close">&#10005;</button><img id="lightbox-img"></div>
 <script>const ITEMS={json.dumps(items, ensure_ascii=False)};</script>
 <script>
 const sidebar=document.getElementById('sidebar'),overlay=document.getElementById('overlay');
@@ -309,6 +333,40 @@ function openDetail(idx){{
     '<h3>'+esc(i.author)+'</h3><div>#'+esc(i.channel)+'</div>'
     +'<div style="color:#9aa4b5;font-size:13px;margin-top:6px">'+esc(i.created_at.slice(0,10))+'</div>'
     +'<p style="word-break:break-all">'+esc(i.content||i.filename)+'</p>';
+  const snsName=u=>{{
+    if(/x[.]com|twitter[.]com/.test(u))return 'X';
+    if(/misskey|mstdn|mastodon|fedibird/.test(u))return 'Misskey/Fediverse';
+    if(/bsky[.]app/.test(u))return 'Bluesky';
+    if(/pixiv[.]net/.test(u))return 'Pixiv';
+    if(/fanbox[.]cc/.test(u))return 'FANBOX';
+    if(/fantia[.]jp/.test(u))return 'Fantia';
+    if(/skeb[.]jp/.test(u))return 'Skeb';
+    if(/youtube[.]com/.test(u))return 'YouTube';
+    if(/nicovideo[.]jp/.test(u))return 'ニコニコ';
+    if(/booth[.]pm/.test(u))return 'BOOTH';
+    try{{return new URL(u).hostname}}catch(e){{return u}}
+  }};
+  const sns=[...(i.artist_urls||[])];
+  (i.source_urls||[]).forEach(u=>{{
+    const m=u.match(/https?://(?:x|twitter)[.]com/([^/]+)/);
+    if(m&&!['i','home','search'].includes(m[1]))sns.push('https://x.com/'+m[1]);
+  }});
+  const snsUniq=[...new Set(sns)];
+  document.getElementById('detail-sns').innerHTML=snsUniq.length
+    ?snsUniq.map(u=>'<a class="sns-link" href="'+esc(u)+'" target="_blank" rel="noopener">'+esc(snsName(u))+'</a>').join('')
+    :'<span style="color:#9aa4b5">取得できず（Danbooru作家情報なし）</span>';
+  const works=ITEMS.map((x,j)=>[x,j]).filter(([x,j])=>j!==idx&&i.artist&&x.artist===i.artist&&!/[.](mp4|webm|mov)$/.test(x.file));
+  document.getElementById('detail-works-title').textContent=
+    '作品一覧'+(i.artist?'（'+i.artist+' / '+works.length+'件）':'');
+  document.getElementById('detail-works').innerHTML=works.length
+    ?works.slice(0,12).map(([x,j])=>'<img src="'+esc(x.file)+'" data-idx="'+j+'" loading="lazy">').join('')
+    :'<span style="color:#9aa4b5">同じ作家の他作品なし</span>';
+  document.querySelectorAll('#detail-works img').forEach(im=>im.onclick=()=>openDetail(+im.dataset.idx));
+  const dm=document.querySelector('#detail-media img');
+  if(dm)dm.onclick=()=>{{
+    document.getElementById('lightbox-img').src=i.file;
+    document.getElementById('lightbox').classList.add('open');
+  }};
   const src=(i.source_urls||[]);
   document.getElementById('detail-sources').innerHTML=src.length
     ?src.map(u=>'<a class="src-link" href="'+esc(u)+'" target="_blank" rel="noopener">'+esc(u)+'</a>').join('')
@@ -329,7 +387,11 @@ function openDetail(idx){{
 function closeDetail(){{detail.classList.remove('open');
   document.getElementById('detail-media').innerHTML='';}}
 document.getElementById('detail-close').onclick=closeDetail;
-document.addEventListener('keydown',e=>{{if(e.key==='Escape')closeDetail()}});
+document.addEventListener('keydown',e=>{{if(e.key==='Escape'){{
+  document.getElementById('lightbox').classList.remove('open');closeDetail();
+}}}});
+document.getElementById('lightbox').onclick=()=>
+  document.getElementById('lightbox').classList.remove('open');
 document.querySelectorAll('.card').forEach(c=>c.onclick=e=>{{
   if(e.target.tagName==='VIDEO')return;
   openDetail(+c.dataset.index);
