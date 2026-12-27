@@ -4,7 +4,9 @@
   2. python export_gallery.py
   3. gallery/index.html を開く（または python -m http.server で配信）
 """
-import asyncio, hashlib, html, json, logging, os, pathlib, re
+import asyncio, hashlib, html, ipaddress, json, logging, os, pathlib, re, socket
+import urllib.error, urllib.parse, urllib.request
+from datetime import datetime, timedelta
 import discord
 
 logging.basicConfig(level=logging.WARNING)
@@ -14,79 +16,275 @@ OUT = ROOT / "gallery"
 MEDIA = OUT / "media"
 MEDIA_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".webm", ".mov"}
 
-def channel_dir(channel):
-    """チャンネル名をフォルダ名に使える形にする"""
-    safe = re.sub(r'[\\/:*?"<>|]', "_", channel.name).strip().strip(".") or "channel"
+MAX_BYTES = 200 * 1024 * 1024      # 1ファイルの上限
+MAX_JSON_BYTES = 5 * 1024 * 1024   # 外部APIのJSON応答の上限
+MISSKEY_HOSTS = {"misskey.io"}     # enrich で問い合わせてよい Misskey インスタンス（.env の MISSKEY_HOSTS で追加）
+TZ_OFFSET_HOURS = 9                # 日付表示のUTCからのずれ（.env の TZ_OFFSET_HOURS で変更）
+URL_RE = re.compile(r"https?://[^\s<>]+")
+_RESERVED_NAMES = {"con", "prn", "aux", "nul", *(f"com{n}" for n in range(1, 10)),
+                   *(f"lpt{n}" for n in range(1, 10))}
+
+
+def _safe_name(name):
+    """チャンネル名・スレッド名をフォルダ名に使える形にする（Windows予約名・末尾のドット/空白も除去）"""
+    safe = re.sub(r'[\\/:*?"<>|]', "_", name or "").strip(". ") or "channel"
+    if safe.split(".")[0].lower() in _RESERVED_NAMES:
+        safe = "_" + safe
     return safe
 
-MAX_BYTES = 200 * 1024 * 1024
-def download(url, dest):
-    """サイズ上限付きダウンロード。LAN内/ローカル宛は拒否"""
-    import ipaddress, urllib.parse, urllib.request
-    host = urllib.parse.urlparse(url).hostname or ""
-    if host in ("localhost",) or host.endswith(".local"):
-        raise ValueError(f"local host blocked: {host}")
-    try:
-        ip = ipaddress.ip_address(host)
-        if ip.is_private or ip.is_loopback or ip.is_link_local:
-            raise ValueError(f"private IP blocked: {host}")
-    except ValueError as e:
-        if "blocked" in str(e):
-            raise
+
+def channel_dir(channel):
+    """チャンネル名をフォルダ名に使える形にする"""
+    return _safe_name(channel.name)
+
+
+class PermanentDownloadError(Exception):
+    """やり直しても成功しない失敗（404・拒否・サイズ超過・内部アドレス宛など）"""
+
+
+def _check_public_host(host):
+    """ホストが公開アドレスにだけ解決されることを確認する。
+    127.1 や 10進/16進表記、内部アドレスに解決されるDNS名も、実際に名前解決した結果で弾く。
+    （名前解決の失敗は OSError のまま通すので、一時的な失敗として再試行される）"""
+    if not host:
+        raise PermanentDownloadError("empty host")
+    for *_, sockaddr in socket.getaddrinfo(host, None):
+        ip = ipaddress.ip_address(sockaddr[0].split("%")[0])
+        if not ip.is_global:
+            raise PermanentDownloadError(f"non-public address blocked: {host} -> {ip}")
+
+
+def _check_url(url):
+    parts = urllib.parse.urlparse(url)
+    if parts.scheme not in ("http", "https"):
+        raise PermanentDownloadError(f"scheme blocked: {parts.scheme or '(none)'}")
+    _check_public_host(parts.hostname)
+
+
+class _GuardedRedirect(urllib.request.HTTPRedirectHandler):
+    """リダイレクト先も毎回検査する"""
+    def __init__(self, check):
+        self._check = check
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self._check(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def download(url, dest, *, check=_check_url, max_bytes=MAX_BYTES):
+    """サイズ上限付きの安全なダウンロード。
+
+    - 接続前とリダイレクトのたびに、宛先が公開アドレスか検査する
+    - 一時ファイル(.part)に書いて、完了してから dest に置き換える（途中で切れたファイルを残さない）
+    - Content-Length より短く切れた場合は失敗として扱う
+    - 4xx（408/429を除く）・サイズ超過・内部アドレス宛は PermanentDownloadError、
+      それ以外（タイムアウト・5xx・切断）は一時的な失敗として元の例外を投げる
+    """
+    dest = pathlib.Path(dest)
+    check(url)
+    part = dest.with_name(dest.name + ".part")
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    total = 0
-    with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:
-        while True:
-            chunk = r.read(1024 * 256)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > MAX_BYTES:
-                f.close(); dest.unlink(missing_ok=True)
-                raise ValueError("file too large")
-            f.write(chunk)
+    try:
+        with urllib.request.build_opener(_GuardedRedirect(check)).open(req, timeout=60) as r:
+            length = r.headers.get("Content-Length")
+            expected = int(length) if length and length.isdigit() else None
+            if expected is not None and expected > max_bytes:
+                raise PermanentDownloadError("file too large")
+            total = 0
+            with open(part, "wb") as f:
+                while True:
+                    chunk = r.read(1024 * 256)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise PermanentDownloadError("file too large")
+                    f.write(chunk)
+            if expected is not None and total != expected:
+                raise OSError(f"incomplete download ({total}/{expected} bytes)")
+        part.replace(dest)
+    except urllib.error.HTTPError as e:
+        part.unlink(missing_ok=True)
+        if 400 <= e.code < 500 and e.code not in (408, 429):
+            raise PermanentDownloadError(f"HTTP {e.code}") from e
+        raise
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+
+
+async def _download_async(url, dest):
+    # 同期の urllib をイベントループから切り離す（Discordのheartbeatを止めない）
+    await asyncio.to_thread(download, url, dest)
+
 
 def load_env():
     env = {}
     p = ROOT / ".env"
     if p.exists():
-        for line in p.read_text(encoding="utf-8").splitlines():
-            if "=" in line and not line.startswith("#"):
-                k, v = line.split("=", 1)
-                env[k.strip()] = v.strip()
+        # utf-8-sig: Windowsのメモ帳で保存したBOM付きでも先頭キーが壊れない
+        for line in p.read_text(encoding="utf-8-sig").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[7:].lstrip()
+            k, v = line.split("=", 1)
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                v = v[1:-1]
+            env[k.strip()] = v
     return env
 
+
+def _int_list(text, label):
+    out = []
+    for x in (text or "").split(","):
+        if x.strip():
+            try:
+                out.append(int(x))
+            except ValueError:
+                raise SystemExit(f".env の {label} は数字のIDをカンマ区切りで書いてください: {x.strip()!r}")
+    return out
+
+
+def _load_json(path, default):
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        raise SystemExit(f"{path} が壊れています。退避または削除してから再実行してください")
+
+
+def _write_json_atomic(path, data, **kw):
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, **kw), encoding="utf-8")
+    tmp.replace(path)
+
+
+async def process_message(msg, channel, items, seen, stats, dl=None):
+    """1件のメッセージのメディアを保存する。
+
+    再試行する価値のある失敗（タイムアウト・5xx・切断など）があれば True を返す。
+    404・サイズ超過・内部アドレス宛のような恒久的な失敗はスキップするだけで False のまま。
+    """
+    dl = dl or _download_async
+    need_retry = False
+    cdir = channel_dir(channel)
+    content = msg.content or ""
+    source_urls = URL_RE.findall(content)
+    candidates = []  # (key, filename, download_url, label, ext)
+    for att in msg.attachments:
+        ext = pathlib.Path(att.filename).suffix.lower()
+        if ext in MEDIA_EXTS:
+            candidates.append((f"{msg.id}:{att.filename}", att.filename, att.url, att.filename, ext))
+    # 本文中の直リンクと埋め込みメディアも拾う
+    urls = list(source_urls)
+    for emb in msg.embeds:
+        if emb.image and emb.image.url: urls.append(emb.image.url)
+        if emb.video and emb.video.url: urls.append(emb.video.url)
+        if emb.thumbnail and emb.thumbnail.url: urls.append(emb.thumbnail.url)
+    for url in urls:
+        clean = url.split("?")[0].rstrip(").,")
+        ext = pathlib.Path(clean).suffix.lower()
+        if ext in MEDIA_EXTS:
+            candidates.append((f"{msg.id}:{clean}", pathlib.Path(clean).name, url, clean[:80], ext))
+    for key, filename, url, label, ext in candidates:
+        if key in seen:
+            continue
+        digest = hashlib.sha1(key.encode()).hexdigest()[:12]
+        name = f"{digest}{ext}"
+        dest = MEDIA / cdir / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if not dest.exists():
+                await dl(url, dest)
+        except PermanentDownloadError as e:
+            print(f"  skip {label}: {e}", flush=True)
+            continue
+        except Exception as e:
+            print(f"  skip {label}: {e}（次回再試行します）", flush=True)
+            need_retry = True
+            continue
+        items.append({
+            "message_id": str(msg.id), "filename": filename,
+            "file": f"media/{cdir}/{name}", "channel": channel.name,
+            "author": str(msg.author), "created_at": msg.created_at.isoformat(),
+            "content": content[:2000], "source_urls": source_urls,
+        })
+        seen.add(key)
+        stats["added"] += 1
+    return need_retry
+
+
+async def scan_channel(channel, state, items, seen, stats, dl=None):
+    """チャンネルを古い順に走査する。
+
+    再試行が必要な失敗があったら、そのメッセージの手前までしか state を進めない。
+    次回はそこから読み直す（取得済みは seen で重複しない）。失敗の有無を返す。
+    """
+    after_id = state.get(str(channel.id))
+    after = discord.Object(id=int(after_id)) if after_id else None
+    last_id = after_id
+    frozen = False
+    async for msg in channel.history(limit=None, oldest_first=True, after=after):
+        stats["scanned"] += 1
+        stats["attach_seen"] += len(msg.attachments)
+        stats["embed_seen"] += len(msg.embeds)
+        if stats["scanned"] % 500 == 0:
+            print(f"  {stats['scanned']} messages, {stats['added']} added", flush=True)
+        if await process_message(msg, channel, items, seen, stats, dl):
+            frozen = True
+        if not frozen:
+            last_id = str(msg.id)
+    if last_id:
+        state[str(channel.id)] = last_id
+    return frozen
+
+
 async def main():
+    global MISSKEY_HOSTS, TZ_OFFSET_HOURS
     env = load_env()
     token = env.get("DISCORD_TOKEN") or os.environ.get("DISCORD_TOKEN", "")
-    channel_ids = [int(x) for x in (env.get("CHANNEL_IDS") or "").split(",") if x.strip()]
-    guild_ids = [int(x) for x in (env.get("GUILD_IDS") or "").split(",") if x.strip()]
+    channel_ids = _int_list(env.get("CHANNEL_IDS"), "CHANNEL_IDS")
+    guild_ids = _int_list(env.get("GUILD_IDS"), "GUILD_IDS")
     if not token or not (channel_ids or guild_ids):
         raise SystemExit(".env に DISCORD_TOKEN と CHANNEL_IDS か GUILD_IDS を設定してください")
+    MISSKEY_HOSTS = {"misskey.io"} | {h.strip().lower() for h in (env.get("MISSKEY_HOSTS") or "").split(",") if h.strip()}
+    try:
+        TZ_OFFSET_HOURS = float(env.get("TZ_OFFSET_HOURS") or 9)
+    except ValueError:
+        raise SystemExit(".env の TZ_OFFSET_HOURS は数字で書いてください（例: 9）")
+    force_enrich = (env.get("REENRICH") or "").lower() in ("1", "true", "yes")
+
     MEDIA.mkdir(parents=True, exist_ok=True)
     index_path = OUT / "index.json"
-    items = json.loads(index_path.read_text(encoding="utf-8")) if index_path.exists() else []
+    state_path = OUT / "state.json"
+    items = _load_json(index_path, [])
+    state = _load_json(state_path, {})
     seen = {i["message_id"] + ":" + i["filename"] for i in items}
 
     intents = discord.Intents.default()
     intents.message_content = True  # 要: Developer PortalでMessage Content IntentをON
     client = discord.Client(intents=intents)
 
-    _ran = False
-    @client.event
-    async def on_ready():
-        nonlocal _ran
-        if _ran:
-            return
-        _ran = True
-        import urllib.request
-        added = 0; scanned = 0; attach_seen = 0; embed_seen = 0
+    def checkpoint():
+        _write_json_atomic(index_path, items, indent=1)
+
+    def save_state():
+        _write_json_atomic(state_path, state)
+
+    failed = False
+
+    async def export_all():
+        nonlocal failed
+        stats = {"added": 0, "scanned": 0, "attach_seen": 0, "embed_seen": 0}
         # 旧形式 media/<file> を media/<channel>/<file> へ移行
         for i in items:
             parts = i["file"].split("/")
             if len(parts) == 2:
-                safe = re.sub(r'[\\/:*?"<>|]', "_", i["channel"]).strip() or "channel"
-                new_rel = f"media/{safe}/{parts[1]}"
+                new_rel = f"media/{_safe_name(i['channel'])}/{parts[1]}"
                 old_p, new_p = OUT / i["file"], OUT / new_rel
                 if old_p.exists() and not new_p.exists():
                     new_p.parent.mkdir(parents=True, exist_ok=True)
@@ -98,6 +296,7 @@ async def main():
             if guild is None:
                 print(f"guild {gid} not found (botが参加してるサーバーか確認)")
                 continue
+            before = len(channels)
             for ch in list(guild.text_channels) + list(getattr(guild, "forums", [])):
                 if ch.permissions_for(guild.me).read_message_history:
                     if hasattr(ch, "history"):
@@ -106,113 +305,80 @@ async def main():
                     try:
                         async for th in ch.archived_threads(limit=None):
                             channels.append(th)
-                    except Exception:
-                        pass
-            print(f"{guild.name}: {len(channels)} channels")
+                    except Exception as e:
+                        print(f"  archived threads skipped for #{ch.name}: {e}", flush=True)
+            print(f"{guild.name}: {len(channels) - before} channels")
         for cid in channel_ids:
             channel = client.get_channel(cid)
             if channel is None:
                 print(f"channel {cid} not found (botが参加してるサーバーか確認)")
                 continue
             channels.append(channel)
+        channels = list({c.id: c for c in channels}.values())  # GUILD_IDS と CHANNEL_IDS の重複を除く
         print(f"channels: {len(channels)}", flush=True)
-        state_path = OUT / "state.json"
-        state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
         for channel in channels:
             print(f"scanning #{channel.name} ...", flush=True)
-            after_id = state.get(str(channel.id))
-            after = discord.Object(id=int(after_id)) if after_id else None
-            last_id = after_id
-            async for msg in channel.history(limit=None, oldest_first=True, after=after):
-                last_id = str(msg.id)
-                scanned += 1; attach_seen += len(msg.attachments); embed_seen += len(msg.embeds)
-                if scanned % 500 == 0:
-                    print(f"  {scanned} messages, {added} added", flush=True)
-                for att in msg.attachments:
-                    ext = pathlib.Path(att.filename).suffix.lower()
-                    if ext not in MEDIA_EXTS:
-                        continue
-                    key = f"{msg.id}:{att.filename}"
-                    if key in seen:
-                        continue
-                    digest = hashlib.sha1(key.encode()).hexdigest()[:12]
-                    name = f"{digest}{ext}"
-                    cdir = channel_dir(channel)
-                    dest = MEDIA / cdir / name
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    try:
-                        if not dest.exists():
-                            download(att.url, dest)
-                    except Exception as e:
-                        print(f"  skip attachment {att.filename}: {e}", flush=True)
-                        continue
-                    items.append({
-                        "message_id": str(msg.id), "filename": att.filename,
-                        "file": f"media/{cdir}/{name}", "channel": channel.name,
-                        "author": str(msg.author), "created_at": msg.created_at.isoformat(),
-                        "content": (msg.content or "")[:2000],
-                        "source_urls": re.findall(r"https?://[^\s<>]+", msg.content or ""),
-                    })
-                    seen.add(key); added += 1
-                # 本文中の直リンクと埋め込みメディアも拾う
-                urls = re.findall(r"https?://[^\s<>]+", msg.content or "")
-                for emb in msg.embeds:
-                    if emb.image and emb.image.url: urls.append(emb.image.url)
-                    if emb.video and emb.video.url: urls.append(emb.video.url)
-                    if emb.thumbnail and emb.thumbnail.url: urls.append(emb.thumbnail.url)
-                for url in urls:
-                    clean = url.split("?")[0].rstrip(").,")
-                    ext = pathlib.Path(clean).suffix.lower()
-                    if ext not in MEDIA_EXTS:
-                        continue
-                    key = f"{msg.id}:{clean}"
-                    if key in seen:
-                        continue
-                    digest = hashlib.sha1(key.encode()).hexdigest()[:12]
-                    name = f"{digest}{ext}"
-                    cdir = channel_dir(channel)
-                    dest = MEDIA / cdir / name
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    try:
-                        if not dest.exists():
-                            download(url, dest)
-                    except Exception as e:
-                        print(f"  skip {clean[:80]}: {e}", flush=True)
-                        continue
-                    items.append({
-                        "message_id": str(msg.id), "filename": pathlib.Path(clean).name,
-                        "file": f"media/{cdir}/{name}", "channel": channel.name,
-                        "author": str(msg.author), "created_at": msg.created_at.isoformat(),
-                        "content": (msg.content or "")[:2000],
-                        "source_urls": re.findall(r"https?://[^\s<>]+", msg.content or ""),
-                    })
-                    seen.add(key); added += 1
-            if last_id:
-                state[str(channel.id)] = last_id
-        state_path.write_text(json.dumps(state), encoding="utf-8")
+            try:
+                frozen = await scan_channel(channel, state, items, seen, stats)
+            except discord.Forbidden:
+                print(f"  skip #{channel.name}: 権限がありません（View Channel / Read Message History を確認）", flush=True)
+                failed = True
+                continue
+            except discord.HTTPException as e:
+                print(f"  skip #{channel.name}: {e}", flush=True)
+                failed = True
+                continue
+            if frozen:
+                print("  一部の取得に失敗したため、次回はその位置から再試行します", flush=True)
+            checkpoint()   # 先に収集結果を保存してから、
+            save_state()   # 読み取り位置を進める（途中で落ちても取りこぼさない）
         items.sort(key=lambda i: i["created_at"], reverse=True)
-        def checkpoint():
-            tmp = index_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
-            tmp.replace(index_path)
         checkpoint()  # enrich前に保存（中断しても収集分は残る）
-        enrich(items, checkpoint)
+        await asyncio.to_thread(enrich, items, checkpoint, force_enrich)
         checkpoint()
-        write_html(items)
-        print(f"scanned {scanned} messages, attachments {attach_seen}, embeds {embed_seen}")
-        print(f"done: {added} added, {len(items)} total -> gallery/index.html")
-        await client.close()
+        await asyncio.to_thread(write_html, items)
+        print(f"scanned {stats['scanned']} messages, attachments {stats['attach_seen']}, embeds {stats['embed_seen']}")
+        print(f"done: {stats['added']} added, {len(items)} total -> gallery/index.html")
 
-    await client.start(token)
+    _ran = False
+
+    @client.event
+    async def on_ready():
+        nonlocal _ran, failed
+        if _ran:
+            return
+        _ran = True
+        try:
+            await export_all()
+        except Exception:
+            logging.exception("エクスポート中にエラーが発生しました")
+            failed = True
+        finally:
+            await client.close()
+
+    try:
+        await client.start(token)
+    except discord.LoginFailure:
+        raise SystemExit("Discordのトークンが無効です。.env の DISCORD_TOKEN を確認してください")
+    except discord.PrivilegedIntentsRequired:
+        raise SystemExit("Developer Portal で Message Content Intent をONにしてください")
+    if failed:
+        raise SystemExit(1)
+
 
 def _get_json(url, data=None, headers=None):
-    import urllib.request
-    h = {"User-Agent": "Mozilla/5.0 discord-gallery/0.3"}
+    h = {"User-Agent": "Mozilla/5.0 discord-gallery/0.4"}
     if headers: h.update(headers)
     body = json.dumps(data).encode() if data is not None else None
     if body: h["Content-Type"] = "application/json"
+    _check_url(url)
     req = urllib.request.Request(url, data=body, headers=h)
-    return json.loads(urllib.request.urlopen(req, timeout=30).read())
+    with urllib.request.build_opener(_GuardedRedirect(_check_url)).open(req, timeout=30) as r:
+        raw = r.read(MAX_JSON_BYTES + 1)
+    if len(raw) > MAX_JSON_BYTES:
+        raise ValueError("response too large")
+    return json.loads(raw)
+
 
 SNS_RE = re.compile(
     r"https?://(?:x\.com|twitter\.com|www\.pixiv\.net|pixiv\.net|bsky\.app|"
@@ -222,14 +388,14 @@ SNS_RE = re.compile(
 def _sns_from_text(text):
     return SNS_RE.findall(text or "")
 
-def enrich(items, checkpoint=None):
+def enrich(items, checkpoint=None, force=False):
     """Danbooru/Pixiv/Misskey/Bluesky/Xからタグと作家SNSを取得（取得済みスキップ）"""
-    import time, urllib.parse
+    import time
     done = 0
     for i in items:
         if "source_urls" not in i:
             i["source_urls"] = re.findall(r"https?://[^\s<>]+", i.get("content") or "")
-        if i.get("enriched_v") == 4:
+        if i.get("enriched_v") == 4 and not force:
             continue
         i.setdefault("tags", []); i.setdefault("artist", ""); i.setdefault("artist_urls", [])
         failed = False
@@ -275,7 +441,7 @@ def enrich(items, checkpoint=None):
                                 i["artist_urls"].append(v["url"])
                     time.sleep(0.5); continue
                 m = re.search(r"https://([\w.-]+)/notes/([\w]+)", url)
-                if m and "misskey" in m.group(1):
+                if m and m.group(1).lower() in MISSKEY_HOSTS:
                     host, note_id = m.group(1), m.group(2)
                     note = _get_json(f"https://{host}/api/notes/show", {"noteId": note_id})
                     for tag in note.get("tags") or []:
@@ -328,7 +494,7 @@ def enrich(items, checkpoint=None):
                             i["artist_urls"].append(v["url"])
                     continue
                 m = re.search(r"https://([\w.-]+)/@([\w.-]+)", u)
-                if m and "misskey" in m.group(1):
+                if m and m.group(1).lower() in MISSKEY_HOSTS:
                     host, username = m.group(1), m.group(2)
                     prof = _get_json(f"https://{host}/api/users/show", {"username": username})
                     for f in prof.get("fields") or []:
@@ -354,9 +520,8 @@ def write_html(items):
     cards = []
     for idx, i in enumerate(items):
         f = html.escape(i["file"]); cap = html.escape(i["content"] or i["filename"])
-        from datetime import datetime, timezone, timedelta
         try:
-            date = html.escape((datetime.fromisoformat(i["created_at"]) + timedelta(hours=9)).strftime("%Y-%m-%d"))
+            date = html.escape((datetime.fromisoformat(i["created_at"]) + timedelta(hours=TZ_OFFSET_HOURS)).strftime("%Y-%m-%d"))
         except Exception:
             date = html.escape(i["created_at"][:10])
         ch = html.escape(i["channel"])
