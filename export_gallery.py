@@ -316,9 +316,9 @@ header{{position:sticky;top:0;z-index:60;display:flex;align-items:center;gap:16p
 .tab{{background:none;border:none;color:#9aa4b5;font-size:15px;padding:8px 14px;border-radius:8px;cursor:pointer}}
 .tab.active{{color:#fff;background:#262c39}}
 #search{{flex:1;max-width:520px;margin-left:auto;background:#1b1e26;border:1px solid #333a4a;border-radius:8px;color:#e6e9f0;padding:9px 14px}}
-#sidebar{{position:fixed;top:0;left:0;bottom:0;width:280px;background:#171a21;z-index:30;transform:translateX(-100%);transition:transform .25s;padding:18px 14px;overflow-y:auto}}
+#sidebar{{position:fixed;top:0;left:0;bottom:0;width:280px;background:#171a21;z-index:70;transform:translateX(-100%);transition:transform .25s;padding:18px 14px;overflow-y:auto}}
 #sidebar.open{{transform:none;box-shadow:8px 0 32px rgba(0,0,0,.5)}}
-#overlay{{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:25;display:none}}
+#overlay{{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:65;display:none}}
 #overlay.open{{display:block}}
 .side-title{{color:#9aa4b5;font-size:12px;letter-spacing:.08em;margin:18px 8px 8px}}
 .nav-item{{display:flex;justify-content:space-between;align-items:center;width:100%;background:none;border:none;color:#e6e9f0;text-align:left;font-size:15px;padding:10px 12px;border-radius:8px;cursor:pointer}}
@@ -345,7 +345,7 @@ small{{color:#9aa4b5}}
 .src-link:hover{{text-decoration:underline}}
 .tag{{display:inline-block;background:#262c39;color:#c9d1e0;border:none;border-radius:999px;padding:4px 10px;margin:3px;font-size:12px;cursor:pointer}}
 .tag:hover{{background:#2f4a73;color:#fff}}
-#detail-close{{position:sticky;top:16px;float:right;background:#262c39;color:#fff;border:none;border-radius:8px;padding:8px 16px;cursor:pointer;z-index:5}}
+#detail-close{{display:block;margin:14px auto 0 0;background:#262c39;color:#fff;border:none;border-radius:8px;padding:8px 16px;cursor:pointer}}
 .related{{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}}
 .related img{{width:100%;height:110px;object-fit:cover;border-radius:8px;cursor:pointer}}
 .detail-media img{{cursor:zoom-in}}
@@ -374,8 +374,9 @@ small{{color:#9aa4b5}}
 {chan_links}
 </aside>
 <main><div class="grid">{''.join(cards)}</div></main>
-<div id="detail"><button id="detail-close">&#8592; 戻る</button><div class="detail-wrap">
-<div class="detail-media" id="detail-media"></div>
+<div id="detail"><div class="detail-wrap">
+<div><div class="detail-media" id="detail-media"></div>
+<button id="detail-close">&#8592; 戻る</button></div>
 <div>
 <div class="panel" id="detail-meta"></div>
 <div class="panel"><h3>投稿者のSNS</h3><div class="sns-row" id="detail-sns"></div></div>
