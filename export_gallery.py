@@ -16,8 +16,35 @@ MEDIA_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".webm", ".mov"}
 
 def channel_dir(channel):
     """チャンネル名をフォルダ名に使える形にする"""
-    safe = re.sub(r'[\\/:*?"<>|]', "_", channel.name).strip() or "channel"
+    safe = re.sub(r'[\\/:*?"<>|]', "_", channel.name).strip().strip(".") or "channel"
     return safe
+
+MAX_BYTES = 200 * 1024 * 1024
+def download(url, dest):
+    """サイズ上限付きダウンロード。LAN内/ローカル宛は拒否"""
+    import ipaddress, urllib.parse, urllib.request
+    host = urllib.parse.urlparse(url).hostname or ""
+    if host in ("localhost",) or host.endswith(".local"):
+        raise ValueError(f"local host blocked: {host}")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local:
+            raise ValueError(f"private IP blocked: {host}")
+    except ValueError as e:
+        if "blocked" in str(e):
+            raise
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    total = 0
+    with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:
+        while True:
+            chunk = r.read(1024 * 256)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_BYTES:
+                f.close(); dest.unlink(missing_ok=True)
+                raise ValueError("file too large")
+            f.write(chunk)
 
 def load_env():
     env = {}
@@ -45,8 +72,13 @@ async def main():
     intents.message_content = True  # 要: Developer PortalでMessage Content IntentをON
     client = discord.Client(intents=intents)
 
+    _ran = False
     @client.event
     async def on_ready():
+        nonlocal _ran
+        if _ran:
+            return
+        _ran = True
         import urllib.request
         added = 0; scanned = 0; attach_seen = 0; embed_seen = 0
         # 旧形式 media/<file> を media/<channel>/<file> へ移行
@@ -66,10 +98,16 @@ async def main():
             if guild is None:
                 print(f"guild {gid} not found (botが参加してるサーバーか確認)")
                 continue
-            for ch in guild.text_channels:
+            for ch in list(guild.text_channels) + list(getattr(guild, "forums", [])):
                 if ch.permissions_for(guild.me).read_message_history:
-                    channels.append(ch)
+                    if hasattr(ch, "history"):
+                        channels.append(ch)
                     channels.extend(ch.threads)
+                    try:
+                        async for th in ch.archived_threads(limit=None):
+                            channels.append(th)
+                    except Exception:
+                        pass
             print(f"{guild.name}: {len(channels)} channels")
         for cid in channel_ids:
             channel = client.get_channel(cid)
@@ -78,9 +116,15 @@ async def main():
                 continue
             channels.append(channel)
         print(f"channels: {len(channels)}", flush=True)
+        state_path = OUT / "state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
         for channel in channels:
             print(f"scanning #{channel.name} ...", flush=True)
-            async for msg in channel.history(limit=None, oldest_first=True):
+            after_id = state.get(str(channel.id))
+            after = discord.Object(id=int(after_id)) if after_id else None
+            last_id = after_id
+            async for msg in channel.history(limit=None, oldest_first=True, after=after):
+                last_id = str(msg.id)
                 scanned += 1; attach_seen += len(msg.attachments); embed_seen += len(msg.embeds)
                 if scanned % 500 == 0:
                     print(f"  {scanned} messages, {added} added", flush=True)
@@ -96,14 +140,18 @@ async def main():
                     cdir = channel_dir(channel)
                     dest = MEDIA / cdir / name
                     dest.parent.mkdir(parents=True, exist_ok=True)
-                    if not dest.exists():
-                        req = urllib.request.Request(att.url, headers={"User-Agent": "Mozilla/5.0"})
-                        dest.write_bytes(urllib.request.urlopen(req, timeout=60).read())
+                    try:
+                        if not dest.exists():
+                            download(att.url, dest)
+                    except Exception as e:
+                        print(f"  skip attachment {att.filename}: {e}", flush=True)
+                        continue
                     items.append({
                         "message_id": str(msg.id), "filename": att.filename,
                         "file": f"media/{cdir}/{name}", "channel": channel.name,
                         "author": str(msg.author), "created_at": msg.created_at.isoformat(),
-                        "content": msg.content[:200],
+                        "content": (msg.content or "")[:2000],
+                        "source_urls": re.findall(r"https?://[^\s<>]+", msg.content or ""),
                     })
                     seen.add(key); added += 1
                 # 本文中の直リンクと埋め込みメディアも拾う
@@ -127,8 +175,7 @@ async def main():
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     try:
                         if not dest.exists():
-                            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                            dest.write_bytes(urllib.request.urlopen(req, timeout=60).read())
+                            download(url, dest)
                     except Exception as e:
                         print(f"  skip {clean[:80]}: {e}", flush=True)
                         continue
@@ -136,12 +183,21 @@ async def main():
                         "message_id": str(msg.id), "filename": pathlib.Path(clean).name,
                         "file": f"media/{cdir}/{name}", "channel": channel.name,
                         "author": str(msg.author), "created_at": msg.created_at.isoformat(),
-                        "content": (msg.content or "")[:200],
+                        "content": (msg.content or "")[:2000],
+                        "source_urls": re.findall(r"https?://[^\s<>]+", msg.content or ""),
                     })
                     seen.add(key); added += 1
+            if last_id:
+                state[str(channel.id)] = last_id
+        state_path.write_text(json.dumps(state), encoding="utf-8")
         items.sort(key=lambda i: i["created_at"], reverse=True)
-        enrich(items)
-        index_path.write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
+        def checkpoint():
+            tmp = index_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
+            tmp.replace(index_path)
+        checkpoint()  # enrich前に保存（中断しても収集分は残る）
+        enrich(items, checkpoint)
+        checkpoint()
         write_html(items)
         print(f"scanned {scanned} messages, attachments {attach_seen}, embeds {embed_seen}")
         print(f"done: {added} added, {len(items)} total -> gallery/index.html")
@@ -166,15 +222,17 @@ SNS_RE = re.compile(
 def _sns_from_text(text):
     return SNS_RE.findall(text or "")
 
-def enrich(items):
+def enrich(items, checkpoint=None):
     """Danbooru/Pixiv/Misskey/Bluesky/Xからタグと作家SNSを取得（取得済みスキップ）"""
     import time, urllib.parse
+    done = 0
     for i in items:
         if "source_urls" not in i:
             i["source_urls"] = re.findall(r"https?://[^\s<>]+", i.get("content") or "")
         if i.get("enriched_v") == 4:
             continue
         i.setdefault("tags", []); i.setdefault("artist", ""); i.setdefault("artist_urls", [])
+        failed = False
         # X等のハッシュタグは本文から
         for tag in re.findall(r"#([^\s#]+)", i.get("content") or ""):
             if tag not in i["tags"]:
@@ -247,6 +305,7 @@ def enrich(items):
                     if u not in i["artist_urls"]:
                         i["artist_urls"].append(u)
             except Exception as e:
+                failed = True
                 print(f"  enrich skip {url[:70]}: {e}", flush=True)
         # 発見したSNSプロフィール欄も調べ、別SNSリンクを辿る（1階層）
         for u in list(i["artist_urls"]):
@@ -277,9 +336,15 @@ def enrich(items):
                     i["artist_urls"] += _sns_from_text(prof.get("description") or "")
                     continue
             except Exception as e:
+                failed = True
                 print(f"  profile scan skip {u[:70]}: {e}", flush=True)
         i["artist_urls"] = list(dict.fromkeys(i["artist_urls"]))
-        i["enriched_v"] = 4
+        if not failed:
+            i["enriched_v"] = 4  # 失敗分は次回再試行（成功扱いにしない）
+        done += 1
+        if checkpoint and done % 50 == 0:
+            checkpoint()
+            print(f"  enrich checkpoint: {done} items saved", flush=True)
 
 def write_html(items):
     from collections import Counter
@@ -289,7 +354,12 @@ def write_html(items):
     cards = []
     for idx, i in enumerate(items):
         f = html.escape(i["file"]); cap = html.escape(i["content"] or i["filename"])
-        date = html.escape(i["created_at"][:10]); ch = html.escape(i["channel"])
+        from datetime import datetime, timezone, timedelta
+        try:
+            date = html.escape((datetime.fromisoformat(i["created_at"]) + timedelta(hours=9)).strftime("%Y-%m-%d"))
+        except Exception:
+            date = html.escape(i["created_at"][:10])
+        ch = html.escape(i["channel"])
         author = html.escape(i["author"])
         tags_text = html.escape(" ".join(i.get("tags") or []))
         kind = "video" if f.endswith((".mp4", ".webm", ".mov")) else "image"
@@ -386,7 +456,7 @@ small{{color:#9aa4b5}}
 <div class="panel"><h3>関連作品（同じチャンネル）</h3><div class="related" id="detail-related"></div></div>
 </div></div></div>
 <div id="lightbox"><button id="lightbox-close">&#10005;</button><img id="lightbox-img"></div>
-<script>const ITEMS={json.dumps(items, ensure_ascii=False)};</script>
+<script>const ITEMS={json.dumps(items, ensure_ascii=False).replace('<', chr(92)+'u003c').replace('>', chr(92)+'u003e').replace('&', chr(92)+'u0026')};</script>
 <script>
 const sidebar=document.getElementById('sidebar'),overlay=document.getElementById('overlay');
 const toggle=o=>{{sidebar.classList.toggle('open',o);overlay.classList.toggle('open',o)}};
@@ -417,7 +487,7 @@ document.querySelectorAll('.chan-item').forEach(b=>b.onclick=()=>{{
 }});
 document.getElementById('search').oninput=e=>{{query=e.target.value.toLowerCase();apply()}};
 const detail=document.getElementById('detail');
-function esc(s){{const d=document.createElement('div');d.textContent=s||'';return d.innerHTML}}
+function esc(s){{const d=document.createElement('div');d.textContent=s||'';return d.innerHTML.replace(/"/g,'&quot;').replace(/'/g,'&#39;')}}
 function openDetail(idx){{
   const i=ITEMS[idx];if(!i)return;
   const isVid=/[.](mp4|webm|mov)$/.test(i.file);
@@ -446,7 +516,7 @@ function openDetail(idx){{
     const m=u.match(/https?:[/][/](?:x|twitter)[.]com[/]([^/]+)/);
     if(m&&!['i','home','search'].includes(m[1]))sns.push('https://x.com/'+m[1]);
   }});
-  const snsUniq=[...new Set(sns)];
+  const snsUniq=[...new Set(sns)].filter(u=>{{try{{return ['http:','https:'].includes(new URL(u).protocol)}}catch(e){{return false}}}});
   document.getElementById('detail-sns').innerHTML=snsUniq.length
     ?snsUniq.map(u=>'<a class="sns-link" href="'+esc(u)+'" target="_blank" rel="noopener">'+esc(snsName(u))+'</a>').join('')
     :'<span style="color:#9aa4b5">取得できず（Danbooru作家情報なし）</span>';
@@ -462,7 +532,7 @@ function openDetail(idx){{
     document.getElementById('lightbox-img').src=i.file;
     document.getElementById('lightbox').classList.add('open');
   }};
-  const src=(i.source_urls||[]);
+  const src=(i.source_urls||[]).filter(u=>{{try{{return ['http:','https:'].includes(new URL(u).protocol)}}catch(e){{return false}}}});
   document.getElementById('detail-sources').innerHTML=src.length
     ?src.map(u=>'<a class="src-link" href="'+esc(u)+'" target="_blank" rel="noopener">'+esc(u)+'</a>').join('')
     :'<span style="color:#9aa4b5">なし</span>';
