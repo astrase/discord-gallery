@@ -149,43 +149,137 @@ async def main():
 
     await client.start(token)
 
+def _get_json(url, data=None, headers=None):
+    import urllib.request
+    h = {"User-Agent": "Mozilla/5.0 discord-gallery/0.3"}
+    if headers: h.update(headers)
+    body = json.dumps(data).encode() if data is not None else None
+    if body: h["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=h)
+    return json.loads(urllib.request.urlopen(req, timeout=30).read())
+
+SNS_RE = re.compile(
+    r"https?://(?:x\.com|twitter\.com|www\.pixiv\.net|pixiv\.net|bsky\.app|"
+    r"misskey\.io|[\w-]+\.misskey\.[\w.]+|fanbox\.cc|www\.fantia\.jp|fantia\.jp|"
+    r"skeb\.jp|booth\.pm|[\w-]+\.booth\.pm)/[^\s<>\"')]+")
+
+def _sns_from_text(text):
+    return SNS_RE.findall(text or "")
+
 def enrich(items):
-    """ソースURL抽出とDanbooruタグ取得（取得済みはスキップ）"""
-    import time, urllib.request
+    """Danbooru/Pixiv/Misskey/Bluesky/Xからタグと作家SNSを取得（取得済みスキップ）"""
+    import time, urllib.parse
     for i in items:
         if "source_urls" not in i:
             i["source_urls"] = re.findall(r"https?://[^\s<>]+", i.get("content") or "")
-        if "tags" in i and "artist_urls" in i:
+        if i.get("enriched_v") == 4:
             continue
-        i["tags"] = []; i.setdefault("artist", ""); i.setdefault("artist_urls", [])
+        i.setdefault("tags", []); i.setdefault("artist", ""); i.setdefault("artist_urls", [])
+        # X等のハッシュタグは本文から
+        for tag in re.findall(r"#([^\s#]+)", i.get("content") or ""):
+            if tag not in i["tags"]:
+                i["tags"].append(tag)
         for url in i["source_urls"]:
-            m = re.search(r"danbooru\.donmai\.us/posts/(\d+)", url)
-            if not m:
-                continue
             try:
-                req = urllib.request.Request(
-                    f"https://danbooru.donmai.us/posts/{m.group(1)}.json",
-                    headers={"User-Agent": "discord-gallery/0.2"})
-                data = json.loads(urllib.request.urlopen(req, timeout=30).read())
-                i["tags"] = (data.get("tag_string") or "").split()
-                i["danbooru_id"] = data.get("id")
-                i["artist"] = (data.get("tag_string_artist") or "").split()[0] if data.get("tag_string_artist") else ""
-                i["artist_urls"] = []
-                if i["artist"]:
-                    import urllib.parse
-                    q = urllib.parse.quote(i["artist"])
-                    req2 = urllib.request.Request(
-                        f"https://danbooru.donmai.us/artists.json?search[name]={q}",
-                        headers={"User-Agent": "discord-gallery/0.2"})
-                    artists = json.loads(urllib.request.urlopen(req2, timeout=30).read())
-                    for a in artists:
-                        for u in a.get("urls") or []:
-                            if not u.get("is_deleted"):
-                                i["artist_urls"].append(u["url"])
-                time.sleep(0.5)
+                m = re.search(r"danbooru\.donmai\.us/posts/(\d+)", url)
+                if m and not i.get("danbooru_id"):
+                    data = _get_json(f"https://danbooru.donmai.us/posts/{m.group(1)}.json")
+                    i["tags"] += [t for t in (data.get("tag_string") or "").split() if t not in i["tags"]]
+                    i["danbooru_id"] = data.get("id")
+                    if data.get("tag_string_artist"):
+                        i["artist"] = data["tag_string_artist"].split()[0]
+                        q = urllib.parse.quote(i["artist"])
+                        for a in _get_json(f"https://danbooru.donmai.us/artists.json?search[name]={q}"):
+                            for u in a.get("urls") or []:
+                                if not u.get("is_deleted") and u["url"] not in i["artist_urls"]:
+                                    i["artist_urls"].append(u["url"])
+                    time.sleep(0.5); continue
+                m = re.search(r"pixiv\.net/(?:en/)?artworks/(\d+)", url)
+                if m:
+                    data = _get_json(f"https://www.pixiv.net/ajax/illust/{m.group(1)}",
+                                     headers={"Referer": "https://www.pixiv.net/"})
+                    body = data.get("body") or {}
+                    for t in (body.get("tags") or {}).get("tags") or []:
+                        name = t.get("tag")
+                        if name and name not in i["tags"]:
+                            i["tags"].append(name)
+                    uid = body.get("userId")
+                    if uid:
+                        i["artist_urls"].append(f"https://www.pixiv.net/users/{uid}")
+                        prof = _get_json(f"https://www.pixiv.net/ajax/user/{uid}?full=1",
+                                         headers={"Referer": "https://www.pixiv.net/"})
+                        pbody = prof.get("body") or {}
+                        for key in ("webpage", "comment"):
+                            i["artist_urls"] += _sns_from_text(pbody.get(key) or "")
+                        social = pbody.get("social") or {}
+                        for v in social.values():
+                            if isinstance(v, dict) and v.get("url"):
+                                i["artist_urls"].append(v["url"])
+                    time.sleep(0.5); continue
+                m = re.search(r"https://([\w.-]+)/notes/([\w]+)", url)
+                if m and "misskey" in m.group(1):
+                    host, note_id = m.group(1), m.group(2)
+                    note = _get_json(f"https://{host}/api/notes/show", {"noteId": note_id})
+                    for tag in note.get("tags") or []:
+                        if tag not in i["tags"]:
+                            i["tags"].append(tag)
+                    user = note.get("user") or {}
+                    if user.get("username"):
+                        i["artist_urls"].append(f"https://{host}/@{user['username']}")
+                        prof = _get_json(f"https://{host}/api/users/show", {"userId": user["id"]})
+                        for f in prof.get("fields") or []:
+                            i["artist_urls"] += _sns_from_text(f.get("value") or "")
+                        i["artist_urls"] += _sns_from_text(prof.get("description") or "")
+                    time.sleep(0.5); continue
+                m = re.search(r"bsky\.app/profile/([^/]+)/post/([\w]+)", url)
+                if m:
+                    handle = m.group(1)
+                    i["artist_urls"].append(f"https://bsky.app/profile/{handle}")
+                    prof = _get_json("https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile"
+                                     f"?actor={urllib.parse.quote(handle)}")
+                    i["artist_urls"] += _sns_from_text(prof.get("description") or "")
+                    for tag in re.findall(r"#([^\s#]+)", prof.get("description") or ""):
+                        pass
+                    time.sleep(0.5); continue
+                m = re.search(r"(?:x|twitter)\.com/([^/]+)/status/", url)
+                if m and m.group(1) not in ("i", "home", "search"):
+                    u = f"https://x.com/{m.group(1)}"
+                    if u not in i["artist_urls"]:
+                        i["artist_urls"].append(u)
             except Exception as e:
-                print(f"  danbooru tags skip {m.group(1)}: {e}", flush=True)
-            break
+                print(f"  enrich skip {url[:70]}: {e}", flush=True)
+        # 発見したSNSプロフィール欄も調べ、別SNSリンクを辿る（1階層）
+        for u in list(i["artist_urls"]):
+            try:
+                m = re.search(r"bsky\.app/profile/([^/]+)", u)
+                if m:
+                    prof = _get_json("https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile"
+                                     f"?actor={urllib.parse.quote(m.group(1))}")
+                    i["artist_urls"] += _sns_from_text(prof.get("description") or "")
+                    continue
+                m = re.search(r"pixiv\.net/users/(\d+)", u)
+                if m:
+                    prof = _get_json(f"https://www.pixiv.net/ajax/user/{m.group(1)}?full=1",
+                                     headers={"Referer": "https://www.pixiv.net/"})
+                    pbody = prof.get("body") or {}
+                    for key in ("webpage", "comment", "name"):
+                        i["artist_urls"] += _sns_from_text(pbody.get(key) or "")
+                    for v in (pbody.get("social") or {}).values():
+                        if isinstance(v, dict) and v.get("url"):
+                            i["artist_urls"].append(v["url"])
+                    continue
+                m = re.search(r"https://([\w.-]+)/@([\w.-]+)", u)
+                if m and "misskey" in m.group(1):
+                    host, username = m.group(1), m.group(2)
+                    prof = _get_json(f"https://{host}/api/users/show", {"username": username})
+                    for f in prof.get("fields") or []:
+                        i["artist_urls"] += _sns_from_text(f.get("value") or "")
+                    i["artist_urls"] += _sns_from_text(prof.get("description") or "")
+                    continue
+            except Exception as e:
+                print(f"  profile scan skip {u[:70]}: {e}", flush=True)
+        i["artist_urls"] = list(dict.fromkeys(i["artist_urls"]))
+        i["enriched_v"] = 4
 
 def write_html(items):
     from collections import Counter
@@ -216,15 +310,15 @@ def write_html(items):
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Discord Gallery</title><style>
 *{{box-sizing:border-box}}body{{background:#0f1117;color:#e6e9f0;font-family:"Segoe UI","Yu Gothic UI",sans-serif;margin:0}}
-header{{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:16px;padding:10px 20px;background:#14171f;border-bottom:1px solid #262c39}}
+header{{position:sticky;top:0;z-index:60;display:flex;align-items:center;gap:16px;padding:10px 20px;background:#14171f;border-bottom:1px solid #262c39}}
 #burger{{background:none;border:none;color:#e6e9f0;font-size:22px;cursor:pointer;padding:4px 8px}}
 .tabs{{display:flex;gap:6px}}
 .tab{{background:none;border:none;color:#9aa4b5;font-size:15px;padding:8px 14px;border-radius:8px;cursor:pointer}}
 .tab.active{{color:#fff;background:#262c39}}
 #search{{flex:1;max-width:520px;margin-left:auto;background:#1b1e26;border:1px solid #333a4a;border-radius:8px;color:#e6e9f0;padding:9px 14px}}
-#sidebar{{position:fixed;top:0;left:0;bottom:0;width:280px;background:#171a21;z-index:30;transform:translateX(-100%);transition:transform .25s;padding:18px 14px;overflow-y:auto}}
+#sidebar{{position:fixed;top:0;left:0;bottom:0;width:280px;background:#171a21;z-index:70;transform:translateX(-100%);transition:transform .25s;padding:18px 14px;overflow-y:auto}}
 #sidebar.open{{transform:none;box-shadow:8px 0 32px rgba(0,0,0,.5)}}
-#overlay{{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:25;display:none}}
+#overlay{{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:65;display:none}}
 #overlay.open{{display:block}}
 .side-title{{color:#9aa4b5;font-size:12px;letter-spacing:.08em;margin:18px 8px 8px}}
 .nav-item{{display:flex;justify-content:space-between;align-items:center;width:100%;background:none;border:none;color:#e6e9f0;text-align:left;font-size:15px;padding:10px 12px;border-radius:8px;cursor:pointer}}
@@ -240,7 +334,7 @@ figcaption{{font-size:13px;margin-top:10px;word-break:break-all}}
 small{{color:#9aa4b5}}
 .hidden{{display:none!important}}
 .card{{cursor:pointer}}
-#detail{{position:fixed;inset:0;z-index:40;background:#0f1117;overflow-y:auto;display:none}}
+#detail{{position:fixed;left:0;right:0;bottom:0;top:57px;z-index:40;background:#0f1117;overflow-y:auto;display:none}}
 #detail.open{{display:block}}
 .detail-wrap{{max-width:1280px;margin:0 auto;padding:32px 48px;display:grid;grid-template-columns:1fr 360px;gap:24px}}
 @media(max-width:900px){{.detail-wrap{{grid-template-columns:1fr}}}}
@@ -251,7 +345,7 @@ small{{color:#9aa4b5}}
 .src-link:hover{{text-decoration:underline}}
 .tag{{display:inline-block;background:#262c39;color:#c9d1e0;border:none;border-radius:999px;padding:4px 10px;margin:3px;font-size:12px;cursor:pointer}}
 .tag:hover{{background:#2f4a73;color:#fff}}
-#detail-close{{position:sticky;top:16px;float:right;background:#262c39;color:#fff;border:none;border-radius:8px;padding:8px 16px;cursor:pointer;z-index:5}}
+#detail-close{{display:block;margin:14px auto 0 0;background:#262c39;color:#fff;border:none;border-radius:8px;padding:8px 16px;cursor:pointer}}
 .related{{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}}
 .related img{{width:100%;height:110px;object-fit:cover;border-radius:8px;cursor:pointer}}
 .detail-media img{{cursor:zoom-in}}
@@ -280,8 +374,9 @@ small{{color:#9aa4b5}}
 {chan_links}
 </aside>
 <main><div class="grid">{''.join(cards)}</div></main>
-<div id="detail"><button id="detail-close">&#8592; 戻る</button><div class="detail-wrap">
-<div class="detail-media" id="detail-media"></div>
+<div id="detail"><div class="detail-wrap">
+<div><div class="detail-media" id="detail-media"></div>
+<button id="detail-close">&#8592; 戻る</button></div>
 <div>
 <div class="panel" id="detail-meta"></div>
 <div class="panel"><h3>投稿者のSNS</h3><div class="sns-row" id="detail-sns"></div></div>
