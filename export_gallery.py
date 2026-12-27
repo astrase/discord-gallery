@@ -172,7 +172,7 @@ def enrich(items):
     for i in items:
         if "source_urls" not in i:
             i["source_urls"] = re.findall(r"https?://[^\s<>]+", i.get("content") or "")
-        if i.get("enriched_v") == 3:
+        if i.get("enriched_v") == 4:
             continue
         i.setdefault("tags", []); i.setdefault("artist", ""); i.setdefault("artist_urls", [])
         # X等のハッシュタグは本文から
@@ -248,8 +248,38 @@ def enrich(items):
                         i["artist_urls"].append(u)
             except Exception as e:
                 print(f"  enrich skip {url[:70]}: {e}", flush=True)
+        # 発見したSNSプロフィール欄も調べ、別SNSリンクを辿る（1階層）
+        for u in list(i["artist_urls"]):
+            try:
+                m = re.search(r"bsky\.app/profile/([^/]+)", u)
+                if m:
+                    prof = _get_json("https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile"
+                                     f"?actor={urllib.parse.quote(m.group(1))}")
+                    i["artist_urls"] += _sns_from_text(prof.get("description") or "")
+                    continue
+                m = re.search(r"pixiv\.net/users/(\d+)", u)
+                if m:
+                    prof = _get_json(f"https://www.pixiv.net/ajax/user/{m.group(1)}?full=1",
+                                     headers={"Referer": "https://www.pixiv.net/"})
+                    pbody = prof.get("body") or {}
+                    for key in ("webpage", "comment", "name"):
+                        i["artist_urls"] += _sns_from_text(pbody.get(key) or "")
+                    for v in (pbody.get("social") or {}).values():
+                        if isinstance(v, dict) and v.get("url"):
+                            i["artist_urls"].append(v["url"])
+                    continue
+                m = re.search(r"https://([\w.-]+)/@([\w.-]+)", u)
+                if m and "misskey" in m.group(1):
+                    host, username = m.group(1), m.group(2)
+                    prof = _get_json(f"https://{host}/api/users/show", {"username": username})
+                    for f in prof.get("fields") or []:
+                        i["artist_urls"] += _sns_from_text(f.get("value") or "")
+                    i["artist_urls"] += _sns_from_text(prof.get("description") or "")
+                    continue
+            except Exception as e:
+                print(f"  profile scan skip {u[:70]}: {e}", flush=True)
         i["artist_urls"] = list(dict.fromkeys(i["artist_urls"]))
-        i["enriched_v"] = 3
+        i["enriched_v"] = 4
 
 def write_html(items):
     from collections import Counter
