@@ -348,7 +348,7 @@ function openDetail(idx){{
   }};
   const sns=[...(i.artist_urls||[])];
   (i.source_urls||[]).forEach(u=>{{
-    const m=u.match(/https?://(?:x|twitter)[.]com/([^/]+)/);
+    const m=u.match(/https?:[/][/](?:x|twitter)[.]com[/]([^/]+)/);
     if(m&&!['i','home','search'].includes(m[1]))sns.push('https://x.com/'+m[1]);
   }});
   const snsUniq=[...new Set(sns)];
