@@ -16,8 +16,8 @@
 
 ## 自分だけ見る方法
 - ローカルで開くだけなら外部公開なし
-- スマホから見るなら、PCで `cd gallery && python -m http.server 8000` を起動して、
-  Tailscale経由で `http://（PCのTailscale IP）:8000` を開く
+- スマホから見るなら、PCで `cd gallery && python -m http.server 8000 --bind （PCのTailscale IP）` を起動して、
+  Tailscale経由で `http://（PCのTailscale IP）:8000` を開く（--bindなしだとLAN全体に公開される）
 - 公開ホスティングには置かない（トークンもメディアも外に出さない）
 
 ## 仕様
