@@ -14,6 +14,11 @@ OUT = ROOT / "gallery"
 MEDIA = OUT / "media"
 MEDIA_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".webm", ".mov"}
 
+def channel_dir(channel):
+    """チャンネル名をフォルダ名に使える形にする"""
+    safe = re.sub(r'[\\/:*?"<>|]', "_", channel.name).strip() or "channel"
+    return safe
+
 def load_env():
     env = {}
     p = ROOT / ".env"
@@ -44,6 +49,17 @@ async def main():
     async def on_ready():
         import urllib.request
         added = 0; scanned = 0; attach_seen = 0; embed_seen = 0
+        # 旧形式 media/<file> を media/<channel>/<file> へ移行
+        for i in items:
+            parts = i["file"].split("/")
+            if len(parts) == 2:
+                safe = re.sub(r'[\\/:*?"<>|]', "_", i["channel"]).strip() or "channel"
+                new_rel = f"media/{safe}/{parts[1]}"
+                old_p, new_p = OUT / i["file"], OUT / new_rel
+                if old_p.exists() and not new_p.exists():
+                    new_p.parent.mkdir(parents=True, exist_ok=True)
+                    old_p.rename(new_p)
+                i["file"] = new_rel
         channels = []
         for gid in guild_ids:
             guild = client.get_guild(gid)
@@ -77,13 +93,15 @@ async def main():
                         continue
                     digest = hashlib.sha1(key.encode()).hexdigest()[:12]
                     name = f"{digest}{ext}"
-                    dest = MEDIA / name
+                    cdir = channel_dir(channel)
+                    dest = MEDIA / cdir / name
+                    dest.parent.mkdir(parents=True, exist_ok=True)
                     if not dest.exists():
                         req = urllib.request.Request(att.url, headers={"User-Agent": "Mozilla/5.0"})
                         dest.write_bytes(urllib.request.urlopen(req, timeout=60).read())
                     items.append({
                         "message_id": str(msg.id), "filename": att.filename,
-                        "file": f"media/{name}", "channel": channel.name,
+                        "file": f"media/{cdir}/{name}", "channel": channel.name,
                         "author": str(msg.author), "created_at": msg.created_at.isoformat(),
                         "content": msg.content[:200],
                     })
@@ -104,7 +122,9 @@ async def main():
                         continue
                     digest = hashlib.sha1(key.encode()).hexdigest()[:12]
                     name = f"{digest}{ext}"
-                    dest = MEDIA / name
+                    cdir = channel_dir(channel)
+                    dest = MEDIA / cdir / name
+                    dest.parent.mkdir(parents=True, exist_ok=True)
                     try:
                         if not dest.exists():
                             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -114,7 +134,7 @@ async def main():
                         continue
                     items.append({
                         "message_id": str(msg.id), "filename": pathlib.Path(clean).name,
-                        "file": f"media/{name}", "channel": channel.name,
+                        "file": f"media/{cdir}/{name}", "channel": channel.name,
                         "author": str(msg.author), "created_at": msg.created_at.isoformat(),
                         "content": (msg.content or "")[:200],
                     })
