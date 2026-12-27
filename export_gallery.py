@@ -140,6 +140,7 @@ async def main():
                     })
                     seen.add(key); added += 1
         items.sort(key=lambda i: i["created_at"], reverse=True)
+        enrich(items)
         index_path.write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
         write_html(items)
         print(f"scanned {scanned} messages, attachments {attach_seen}, embeds {embed_seen}")
@@ -148,23 +149,49 @@ async def main():
 
     await client.start(token)
 
+def enrich(items):
+    """ソースURL抽出とDanbooruタグ取得（取得済みはスキップ）"""
+    import time, urllib.request
+    for i in items:
+        if "source_urls" not in i:
+            i["source_urls"] = re.findall(r"https?://[^\s<>]+", i.get("content") or "")
+        if "tags" in i:
+            continue
+        i["tags"] = []
+        for url in i["source_urls"]:
+            m = re.search(r"danbooru\.donmai\.us/posts/(\d+)", url)
+            if not m:
+                continue
+            try:
+                req = urllib.request.Request(
+                    f"https://danbooru.donmai.us/posts/{m.group(1)}.json",
+                    headers={"User-Agent": "discord-gallery/0.2"})
+                data = json.loads(urllib.request.urlopen(req, timeout=30).read())
+                i["tags"] = (data.get("tag_string") or "").split()
+                i["danbooru_id"] = data.get("id")
+                time.sleep(0.5)
+            except Exception as e:
+                print(f"  danbooru tags skip {m.group(1)}: {e}", flush=True)
+            break
+
 def write_html(items):
     from collections import Counter
     channels = Counter(i["channel"] for i in items)
     n_img = sum(1 for i in items if not i["file"].endswith((".mp4", ".webm", ".mov")))
     n_vid = len(items) - n_img
     cards = []
-    for i in items:
+    for idx, i in enumerate(items):
         f = html.escape(i["file"]); cap = html.escape(i["content"] or i["filename"])
         date = html.escape(i["created_at"][:10]); ch = html.escape(i["channel"])
         author = html.escape(i["author"])
+        tags_text = html.escape(" ".join(i.get("tags") or []))
         kind = "video" if f.endswith((".mp4", ".webm", ".mov")) else "image"
         if kind == "video":
             media = f'<video src="{f}" controls preload="metadata"></video>'
         else:
-            media = f'<a href="{f}" target="_blank"><img src="{f}" loading="lazy" alt="{cap}"></a>'
+            media = f'<img src="{f}" loading="lazy" alt="{cap}">'
         cards.append(
-            f'<figure class="card" data-kind="{kind}" data-channel="{ch}" data-text="{cap} {author} {ch}">'
+            f'<figure class="card" data-index="{idx}" data-kind="{kind}" data-channel="{ch}" data-text="{cap} {author} {ch} {tags_text}">'
             f'<div class="card-head"><span class="author">{author}</span>'
             f'<span class="chan">#{ch}</span></div>{media}'
             f'<figcaption>{cap}<br><small>{date}</small></figcaption></figure>')
@@ -199,6 +226,21 @@ img,video{{width:100%;border-radius:10px;display:block}}
 figcaption{{font-size:13px;margin-top:10px;word-break:break-all}}
 small{{color:#9aa4b5}}
 .hidden{{display:none!important}}
+.card{{cursor:pointer}}
+#detail{{position:fixed;inset:0;z-index:40;background:#0f1117;overflow-y:auto;display:none}}
+#detail.open{{display:block}}
+.detail-wrap{{max-width:1400px;margin:0 auto;padding:20px;display:grid;grid-template-columns:1fr 360px;gap:24px}}
+@media(max-width:900px){{.detail-wrap{{grid-template-columns:1fr}}}}
+.detail-media img,.detail-media video{{width:100%;border-radius:12px}}
+.panel{{background:#171a21;border:1px solid #22262f;border-radius:14px;padding:16px;margin-bottom:16px}}
+.panel h3{{margin:0 0 12px;font-size:14px;color:#9aa4b5}}
+.src-link{{display:block;color:#7aa7f0;text-decoration:none;word-break:break-all;margin:6px 0;font-size:13px}}
+.src-link:hover{{text-decoration:underline}}
+.tag{{display:inline-block;background:#262c39;color:#c9d1e0;border:none;border-radius:999px;padding:4px 10px;margin:3px;font-size:12px;cursor:pointer}}
+.tag:hover{{background:#2f4a73;color:#fff}}
+#detail-close{{position:sticky;top:16px;float:right;background:#262c39;color:#fff;border:none;border-radius:8px;padding:8px 16px;cursor:pointer;z-index:5}}
+.related{{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}}
+.related img{{width:100%;height:110px;object-fit:cover;border-radius:8px;cursor:pointer}}
 </style></head><body>
 <header>
 <button id="burger" aria-label="menu">&#9776;</button>
@@ -217,6 +259,15 @@ small{{color:#9aa4b5}}
 {chan_links}
 </aside>
 <main><div class="grid">{''.join(cards)}</div></main>
+<div id="detail"><button id="detail-close">&#8592; 戻る</button><div class="detail-wrap">
+<div class="detail-media" id="detail-media"></div>
+<div>
+<div class="panel" id="detail-meta"></div>
+<div class="panel"><h3>ソース / SNSリンク</h3><div id="detail-sources"></div></div>
+<div class="panel"><h3>タグ (Danbooru)</h3><div id="detail-tags"></div></div>
+<div class="panel"><h3>関連作品（同じチャンネル）</h3><div class="related" id="detail-related"></div></div>
+</div></div></div>
+<script>const ITEMS={json.dumps(items, ensure_ascii=False)};</script>
 <script>
 const sidebar=document.getElementById('sidebar'),overlay=document.getElementById('overlay');
 const toggle=o=>{{sidebar.classList.toggle('open',o);overlay.classList.toggle('open',o)}};
@@ -246,6 +297,43 @@ document.querySelectorAll('.chan-item').forEach(b=>b.onclick=()=>{{
   b.classList.add('active');toggle(false);apply();
 }});
 document.getElementById('search').oninput=e=>{{query=e.target.value.toLowerCase();apply()}};
+const detail=document.getElementById('detail');
+function esc(s){{const d=document.createElement('div');d.textContent=s||'';return d.innerHTML}}
+function openDetail(idx){{
+  const i=ITEMS[idx];if(!i)return;
+  const isVid=/[.](mp4|webm|mov)$/.test(i.file);
+  document.getElementById('detail-media').innerHTML=isVid
+    ?'<video src="'+esc(i.file)+'" controls autoplay></video>'
+    :'<img src="'+esc(i.file)+'">';
+  document.getElementById('detail-meta').innerHTML=
+    '<h3>'+esc(i.author)+'</h3><div>#'+esc(i.channel)+'</div>'
+    +'<div style="color:#9aa4b5;font-size:13px;margin-top:6px">'+esc(i.created_at.slice(0,10))+'</div>'
+    +'<p style="word-break:break-all">'+esc(i.content||i.filename)+'</p>';
+  const src=(i.source_urls||[]);
+  document.getElementById('detail-sources').innerHTML=src.length
+    ?src.map(u=>'<a class="src-link" href="'+esc(u)+'" target="_blank" rel="noopener">'+esc(u)+'</a>').join('')
+    :'<span style="color:#9aa4b5">なし</span>';
+  const tags=i.tags||[];
+  document.getElementById('detail-tags').innerHTML=tags.length
+    ?tags.map(t=>'<button class="tag" data-tag="'+esc(t)+'">'+esc(t)+'</button>').join('')
+    :'<span style="color:#9aa4b5">タグなし（Danbooruソースのみ取得）</span>';
+  document.querySelectorAll('#detail-tags .tag').forEach(b=>b.onclick=()=>{{
+    closeDetail();const sb=document.getElementById('search');
+    sb.value=b.dataset.tag;query=b.dataset.tag.toLowerCase();apply();
+  }});
+  const rel=ITEMS.map((x,j)=>[x,j]).filter(([x,j])=>j!==idx&&x.channel===i.channel&&!/[.](mp4|webm|mov)$/.test(x.file)).slice(0,8);
+  document.getElementById('detail-related').innerHTML=rel.map(([x,j])=>'<img src="'+esc(x.file)+'" data-idx="'+j+'" loading="lazy">').join('');
+  document.querySelectorAll('#detail-related img').forEach(im=>im.onclick=()=>openDetail(+im.dataset.idx));
+  detail.classList.add('open');detail.scrollTop=0;
+}}
+function closeDetail(){{detail.classList.remove('open');
+  document.getElementById('detail-media').innerHTML='';}}
+document.getElementById('detail-close').onclick=closeDetail;
+document.addEventListener('keydown',e=>{{if(e.key==='Escape')closeDetail()}});
+document.querySelectorAll('.card').forEach(c=>c.onclick=e=>{{
+  if(e.target.tagName==='VIDEO')return;
+  openDetail(+c.dataset.index);
+}});
 </script></body></html>"""
     (OUT / "index.html").write_text(page, encoding="utf-8")
 
