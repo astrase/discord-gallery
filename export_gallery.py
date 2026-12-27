@@ -149,22 +149,104 @@ async def main():
     await client.start(token)
 
 def write_html(items):
+    from collections import Counter
+    channels = Counter(i["channel"] for i in items)
+    n_img = sum(1 for i in items if not i["file"].endswith((".mp4", ".webm", ".mov")))
+    n_vid = len(items) - n_img
     cards = []
     for i in items:
         f = html.escape(i["file"]); cap = html.escape(i["content"] or i["filename"])
         date = html.escape(i["created_at"][:10]); ch = html.escape(i["channel"])
-        if f.endswith((".mp4", ".webm", ".mov")):
+        author = html.escape(i["author"])
+        kind = "video" if f.endswith((".mp4", ".webm", ".mov")) else "image"
+        if kind == "video":
             media = f'<video src="{f}" controls preload="metadata"></video>'
         else:
             media = f'<a href="{f}" target="_blank"><img src="{f}" loading="lazy" alt="{cap}"></a>'
-        cards.append(f'<figure>{media}<figcaption>{cap}<br><small>{date} · #{ch}</small></figcaption></figure>')
+        cards.append(
+            f'<figure class="card" data-kind="{kind}" data-channel="{ch}" data-text="{cap} {author} {ch}">'
+            f'<div class="card-head"><span class="author">{author}</span>'
+            f'<span class="chan">#{ch}</span></div>{media}'
+            f'<figcaption>{cap}<br><small>{date}</small></figcaption></figure>')
+    chan_links = "".join(
+        f'<button class="nav-item chan-item" data-channel="{html.escape(c)}">'
+        f'# {html.escape(c)} <span class="count">{n}</span></button>'
+        for c, n in channels.most_common())
     page = f"""<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Discord Gallery</title><style>
-body{{background:#1b1e26;color:#e6e9f0;font-family:sans-serif;margin:24px}}
-.grid{{columns:4 260px;column-gap:16px}}figure{{break-inside:avoid;margin:0 0 16px;background:#20242f;border-radius:10px;padding:10px}}
-img,video{{width:100%;border-radius:6px;display:block}}figcaption{{font-size:13px;margin-top:8px;word-break:break-all}}
-small{{color:#9aa4b5}}</style></head><body>
-<h1>Discord Gallery ({len(items)})</h1><div class="grid">{''.join(cards)}</div></body></html>"""
+*{{box-sizing:border-box}}body{{background:#0f1117;color:#e6e9f0;font-family:"Segoe UI","Yu Gothic UI",sans-serif;margin:0}}
+header{{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:16px;padding:10px 20px;background:#14171f;border-bottom:1px solid #262c39}}
+#burger{{background:none;border:none;color:#e6e9f0;font-size:22px;cursor:pointer;padding:4px 8px}}
+.tabs{{display:flex;gap:6px}}
+.tab{{background:none;border:none;color:#9aa4b5;font-size:15px;padding:8px 14px;border-radius:8px;cursor:pointer}}
+.tab.active{{color:#fff;background:#262c39}}
+#search{{flex:1;max-width:520px;margin-left:auto;background:#1b1e26;border:1px solid #333a4a;border-radius:8px;color:#e6e9f0;padding:9px 14px}}
+#sidebar{{position:fixed;top:0;left:0;bottom:0;width:280px;background:#171a21;z-index:30;transform:translateX(-100%);transition:transform .25s;padding:18px 14px;overflow-y:auto}}
+#sidebar.open{{transform:none;box-shadow:8px 0 32px rgba(0,0,0,.5)}}
+#overlay{{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:25;display:none}}
+#overlay.open{{display:block}}
+.side-title{{color:#9aa4b5;font-size:12px;letter-spacing:.08em;margin:18px 8px 8px}}
+.nav-item{{display:flex;justify-content:space-between;align-items:center;width:100%;background:none;border:none;color:#e6e9f0;text-align:left;font-size:15px;padding:10px 12px;border-radius:8px;cursor:pointer}}
+.nav-item:hover,.nav-item.active{{background:#262c39}}
+.count{{color:#9aa4b5;font-size:12px}}
+main{{max-width:1500px;margin:0 auto;padding:24px 20px}}
+.grid{{columns:4 300px;column-gap:18px}}
+.card{{break-inside:avoid;margin:0 0 18px;background:#171a21;border:1px solid #22262f;border-radius:14px;padding:14px}}
+.card-head{{display:flex;justify-content:space-between;gap:8px;margin-bottom:10px;font-size:13px}}
+.author{{font-weight:600}}.chan{{color:#9aa4b5}}
+img,video{{width:100%;border-radius:10px;display:block}}
+figcaption{{font-size:13px;margin-top:10px;word-break:break-all}}
+small{{color:#9aa4b5}}
+.hidden{{display:none!important}}
+</style></head><body>
+<header>
+<button id="burger" aria-label="menu">&#9776;</button>
+<nav class="tabs">
+<button class="tab active" data-kind="all">すべて ({len(items)})</button>
+<button class="tab" data-kind="image">画像 ({n_img})</button>
+<button class="tab" data-kind="video">動画 ({n_vid})</button>
+</nav>
+<input id="search" type="search" placeholder="キャプション・作者・チャンネルで検索...">
+</header>
+<div id="overlay"></div>
+<aside id="sidebar">
+<div class="side-title">メニュー</div>
+<button class="nav-item active" id="home">&#8962; ホーム <span class="count">{len(items)}</span></button>
+<div class="side-title">Discordチャンネル</div>
+{chan_links}
+</aside>
+<main><div class="grid">{''.join(cards)}</div></main>
+<script>
+const sidebar=document.getElementById('sidebar'),overlay=document.getElementById('overlay');
+const toggle=o=>{{sidebar.classList.toggle('open',o);overlay.classList.toggle('open',o)}};
+document.getElementById('burger').onclick=()=>toggle(true);
+overlay.onclick=()=>toggle(false);
+let kind='all',channel='',query='';
+function apply(){{
+  document.querySelectorAll('.card').forEach(c=>{{
+    const ok=(kind==='all'||c.dataset.kind===kind)
+      &&(!channel||c.dataset.channel===channel)
+      &&(!query||c.dataset.text.toLowerCase().includes(query));
+    c.classList.toggle('hidden',!ok);
+  }});
+}}
+document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{{
+  document.querySelectorAll('.tab').forEach(x=>x.classList.remove('active'));
+  t.classList.add('active');kind=t.dataset.kind;apply();
+}});
+document.getElementById('home').onclick=e=>{{
+  channel='';document.querySelectorAll('.chan-item').forEach(x=>x.classList.remove('active'));
+  e.currentTarget.classList.add('active');toggle(false);apply();
+}};
+document.querySelectorAll('.chan-item').forEach(b=>b.onclick=()=>{{
+  channel=b.dataset.channel;
+  document.querySelectorAll('.chan-item').forEach(x=>x.classList.remove('active'));
+  document.getElementById('home').classList.remove('active');
+  b.classList.add('active');toggle(false);apply();
+}});
+document.getElementById('search').oninput=e=>{{query=e.target.value.toLowerCase();apply()}};
+</script></body></html>"""
     (OUT / "index.html").write_text(page, encoding="utf-8")
 
 if __name__ == "__main__":
