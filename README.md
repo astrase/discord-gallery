@@ -1,7 +1,8 @@
 # discord-gallery (Rust版)
 
 Discordサーバーに投稿された画像・動画を保存して、ローカルで見られるギャラリー(`gallery/index.html`)にします。
-Python版(`export_gallery.py`)と同じ `gallery/index.json` 形式を読み書きします。
+Python版は `main` ブランチにあります（`export_gallery.py`）。このブランチはRust版だけの配布用で、`main` にマージしないでください（Python版とタグ・作家SNSの自動取得enrichが消えます）。
+`gallery/index.json` 形式はPython版と共通で、enrich済みのタグはそのまま表示されます。
 
 ## 準備
 1. Developer Portal でBotを作り、トークンを取得する
@@ -10,8 +11,12 @@ Python版(`export_gallery.py`)と同じ `gallery/index.json` 形式を読み書�
 3. Botをサーバーに招待し、対象チャンネルの「チャンネルを見る」「メッセージ履歴を読む」権限を付ける
 4. `.env.example` を `.env` にコピーして、`DISCORD_TOKEN` と `GUILD_IDS`（または `CHANNEL_IDS`）を書く
 
+Windowsでは `.env` を用意して `run_gallery_rust.bat` をダブルクリックしてください。
+初回はビルドに約3分かかります。終わると `gallery/index.html` が開きます。
+
+手動で実行する場合:
 ```
-cargo run --release
+cargo run --release --locked
 ```
 （Rust 1.89 でビルドとテストを確認しています）
 

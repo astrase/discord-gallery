@@ -12,7 +12,8 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-cargo run --release --manifest-path Cargo.toml
+echo First run builds the program and may take a few minutes.
+cargo run --release --locked
 if errorlevel 1 (
   echo Failed. See messages above.
   pause
