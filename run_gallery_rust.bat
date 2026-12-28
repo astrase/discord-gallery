@@ -12,7 +12,7 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-cargo run --release --manifest-path rust\Cargo.toml
+cargo run --release --manifest-path Cargo.toml
 if errorlevel 1 (
   echo Failed. See messages above.
   pause
