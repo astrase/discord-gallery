@@ -1,5 +1,5 @@
 //! チャンネルの走査と、メッセージからのメディア保存
-use crate::discord::{Api, ApiError, Chan};
+use crate::discord::{is_snowflake, Api, ApiError, Chan};
 use crate::model::{digest12, ext_of, safe_name, Item, MEDIA_EXTS};
 use crate::net::{DlError, Guard};
 use regex::Regex;
@@ -114,7 +114,11 @@ impl<'a> Scanner<'a> {
             let name = format!("{}.{ext}", digest12(&key));
             let dest = self.media_root.join(&cdir).join(&name);
             if let Some(parent) = dest.parent() {
-                let _ = fs::create_dir_all(parent);
+                if let Err(e) = fs::create_dir_all(parent) {
+                    eprintln!("  skip {label}: {e}（次回再試行します）");
+                    need_retry = true;
+                    continue;
+                }
             }
             if !dest.exists() {
                 match self.fetch.fetch(&url, &dest) {
@@ -163,8 +167,10 @@ impl<'a> Scanner<'a> {
         seen: &mut HashSet<String>,
         stats: &mut Stats,
     ) -> Result<bool, ApiError> {
-        let mut cursor = state.get(&chan.id).cloned().unwrap_or_else(|| "0".to_string());
-        let mut safe_pos = state.get(&chan.id).cloned();
+        // state.json の値をそのままクエリへ埋め込まない（数字でなければ最初から読み直す）
+        let saved = state.get(&chan.id).filter(|v| is_snowflake(v)).cloned();
+        let mut cursor = saved.clone().unwrap_or_else(|| "0".to_string());
+        let mut safe_pos = saved;
         let mut frozen = false;
         let mut error: Option<ApiError> = None;
         loop {
@@ -183,6 +189,11 @@ impl<'a> Scanner<'a> {
             // 返却順に依存せず、IDの小さい順（古い順）に処理する
             batch.sort_by_key(msg_id_num);
             let newest = batch.last().and_then(|m| m["id"].as_str()).unwrap_or("").to_string();
+            // カーソルより新しいものが無ければ終わり（同じバッチが返り続けても無限ループしない）
+            let cursor_num: u64 = cursor.parse().unwrap_or(u64::MAX);
+            if msg_id_num(batch.last().unwrap()) <= cursor_num {
+                break;
+            }
             let batch_len = batch.len();
             for msg in &batch {
                 stats.scanned += 1;
@@ -196,7 +207,7 @@ impl<'a> Scanner<'a> {
                     frozen = true;
                 }
                 if !frozen {
-                    safe_pos = msg["id"].as_str().map(|s| s.to_string());
+                    safe_pos = msg["id"].as_str().filter(|s| is_snowflake(s)).map(|s| s.to_string());
                 }
             }
             if batch_len == 100 {
@@ -482,5 +493,43 @@ mod tests {
         let mut names: Vec<_> = items.iter().map(|i| i.filename.clone()).collect();
         names.sort();
         assert_eq!(names, vec!["a.jpg", "t.png"]);
+    }
+
+    #[test]
+    fn invalid_saved_cursor_is_not_put_into_the_query() {
+        let mut api = FakeApi::default();
+        api.messages.insert("10".into(), vec![msg(1, "a.png", "")]);
+        let fetch = FakeFetch::default();
+        let d = tmpdir("cursor");
+        let (mut state, mut items, mut seen) = (HashMap::new(), Vec::new(), HashSet::new());
+        state.insert("10".to_string(), "0&limit=1".to_string());
+        run(&api, &fetch, &d, &mut state, &mut items, &mut seen).unwrap();
+        assert!(api.requests.borrow()[0].ends_with("after=0"), "{:?}", api.requests.borrow()[0]);
+        assert_eq!(state["10"], "1");
+    }
+
+    #[test]
+    fn replayed_batch_does_not_loop_forever() {
+        struct Replay;
+        impl Api for Replay {
+            fn get(&self, _path: &str) -> Result<Value, ApiError> {
+                // after を無視して常に同じ100件を返す壊れたAPI
+                Ok(Value::Array(
+                    (1..=100u64)
+                        .map(|i| serde_json::json!({"id": i.to_string(), "content": "",
+                            "author": {"username": "u"}, "timestamp": "2026-12-26T00:00:00+00:00",
+                            "attachments": [], "embeds": []}))
+                        .collect(),
+                ))
+            }
+        }
+        let fetch = FakeFetch::default();
+        let d = tmpdir("replay");
+        let (mut state, mut items, mut seen) = (HashMap::new(), Vec::new(), HashSet::new());
+        let sc = Scanner::new(&Replay, &fetch, d.join("media"));
+        let mut stats = Stats::default();
+        sc.scan_channel(&chan("10"), &mut state, &mut items, &mut seen, &mut stats).unwrap();
+        assert_eq!(stats.scanned, 100);
+        assert_eq!(state["10"], "100");
     }
 }

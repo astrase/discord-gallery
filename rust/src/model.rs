@@ -8,9 +8,10 @@ use std::path::Path;
 
 pub const MEDIA_EXTS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "mp4", "webm", "mov"];
 
-const RESERVED_NAMES: [&str; 22] = [
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+const RESERVED_NAMES: [&str; 26] = [
+    "con", "prn", "aux", "nul", "conin$", "conout$", "com0", "com1", "com2", "com3", "com4",
+    "com5", "com6", "com7", "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5",
+    "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
@@ -73,7 +74,9 @@ pub fn load_env(root: &Path) -> HashMap<String, String> {
 }
 
 /// チャンネル名・スレッド名をフォルダ名に使える形にする
-/// （Windows予約名・前後のドットと空白も処理する）
+/// （Windows予約名・制御文字・前後のドットと空白も処理する）。
+/// 長すぎる名前（日本語100文字のスレッド名はUTF-8で300バイトになりフォルダを
+/// 作れない）は、衝突しないよう元の名前のハッシュを付けて100バイト以内に切り詰める。
 pub fn safe_name(name: &str) -> String {
     let replaced: String = name
         .chars()
@@ -82,10 +85,22 @@ pub fn safe_name(name: &str) -> String {
     let trimmed = replaced.trim_matches(|c: char| c == '.' || c == ' ');
     let s = if trimmed.is_empty() { "channel" } else { trimmed };
     let stem = s.split('.').next().unwrap_or("").to_lowercase();
-    if RESERVED_NAMES.contains(&stem.as_str()) {
+    let s = if RESERVED_NAMES.contains(&stem.as_str()) {
         format!("_{s}")
     } else {
         s.to_string()
+    };
+    if s.len() > 100 {
+        let mut end = 91;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        let cut = &s[..end];
+        let cut = cut.trim_matches(|c: char| c == '.' || c == ' ');
+        let cut = if cut.is_empty() { "channel" } else { cut };
+        format!("{cut}-{}", &digest12(name)[..8])
+    } else {
+        s
     }
 }
 
@@ -151,6 +166,16 @@ mod tests {
         assert_eq!(safe_name("nul.txt"), "_nul.txt");
         assert_eq!(safe_name("ふつう"), "ふつう");
         assert_eq!(safe_name("trailing. "), "trailing");
+        assert_eq!(safe_name("conin$"), "_conin$");
+        assert_eq!(safe_name("a\u{0}b\nc"), "a_b_c");
+    }
+
+    #[test]
+    fn safe_name_truncates_long_names_without_colliding() {
+        let a = safe_name(&"あ".repeat(100));
+        let b = safe_name(&format!("{}い", "あ".repeat(99)));
+        assert!(a.len() <= 100, "{}", a.len());
+        assert_ne!(a, b);
     }
 
     #[test]
