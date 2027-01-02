@@ -170,6 +170,62 @@ class UrlGuardTests(unittest.TestCase):
         with self.assertRaises((g.PermanentDownloadError, OSError)):
             handler.redirect_request(req, None, 302, "Found", {}, "http://127.1/secret.png")
 
+    def test_connect_pinned_accepts_default_timeout_sentinel(self):
+        # http.client の既定 timeout（数値でない目印）を渡しても例外にならないこと
+        import socket as _socket
+        from unittest import mock
+        srv = _socket.socket()
+        srv.bind(("127.0.0.1", 0)); srv.listen(1)
+        port = srv.getsockname()[1]
+        local = [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+        try:
+            with mock.patch.object(g.socket, "getaddrinfo", return_value=local), \
+                 mock.patch.object(g, "_is_public_ip", return_value=True):
+                sock = g._connect_pinned("example.com", port, _socket._GLOBAL_DEFAULT_TIMEOUT)
+                self.assertEqual(sock.getsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY), 1)
+                sock.close()
+        finally:
+            srv.close()
+
+    def test_pinned_https_verifies_hostname_against_certificate(self):
+        # 接続先IPを固定しつつ、SNI・証明書検証は元のホスト名で行う結合テスト
+        import shutil, socket as _socket, ssl, subprocess
+        from unittest import mock
+        if not shutil.which("openssl"):
+            self.skipTest("openssl がない")
+        with tempfile.TemporaryDirectory() as d:
+            cert, key = f"{d}/cert.pem", f"{d}/key.pem"
+            r = subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", key, "-out", cert,
+                 "-days", "1", "-nodes", "-subj", "/CN=example.com",
+                 "-addext", "subjectAltName=DNS:example.com"],
+                capture_output=True)
+            if r.returncode != 0:
+                self.skipTest("証明書を生成できない")
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(cert, key)
+            srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            port = srv.server_port
+            local = [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+            client_ctx = ssl.create_default_context(cafile=cert)
+            try:
+                with mock.patch.object(g.socket, "getaddrinfo", return_value=local), \
+                     mock.patch.object(g, "_is_public_ip", return_value=True):
+                    conn = g._PinnedHTTPSConnection("example.com", port, context=client_ctx, timeout=5)
+                    conn.request("GET", "/ok")
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.read(), b"PNGDATA")
+                    conn.close()
+                    # 証明書とホスト名が合わなければ検証で落ちる
+                    bad = g._PinnedHTTPSConnection("other.example", port, context=client_ctx, timeout=5)
+                    with self.assertRaises(ssl.SSLError):
+                        bad.request("GET", "/ok")
+                    bad.close()
+            finally:
+                srv.shutdown()
+
     def test_download_refuses_localhost_before_connecting(self):
         with tempfile.TemporaryDirectory() as d, self.assertRaises(g.PermanentDownloadError):
             g.download("http://127.0.0.1:9/a.png", pathlib.Path(d) / "a.png")
@@ -224,6 +280,13 @@ class DownloadTests(ServerCase):
         self.assertEqual(list(self.dir.iterdir()), [])
         dest = self._dl("/png", name="f.png")
         self.assertTrue(dest.read_bytes().startswith(b"\x89PNG"))
+
+    def test_mp4_mov_without_ftyp_head_box_is_saved(self):
+        # ftyp で始まらない古い QuickTime 等（wide/moov/mdat/free/skip/pnot 先頭）も保存できる
+        for box in (b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot"):
+            with self.subTest(box=box):
+                self.assertTrue(g._looks_like_media(b"\x00\x00\x00\x18" + box + b"DATA"))
+        self.assertFalse(g._looks_like_media(b"<html><script>alert(1)</script>"))
 
     def test_slow_drip_hits_the_deadline(self):
         with self.assertRaises(TimeoutError):
@@ -299,6 +362,31 @@ class ScanRetryTests(unittest.TestCase):
         self.assertEqual(state["8"], "2")
         self.assertEqual([i["message_id"] for i in items], ["2"])
 
+    def test_dead_link_gives_up_after_max_transient_failures(self):
+        # 消えたドメインの直リンクで読み取り位置が永久に止まらないこと
+        ch = FakeChannel(11, "general", [fake_msg(1), fake_msg(2), fake_msg(3)])
+        items, seen, state = [], set(), {}
+        calls = []
+
+        async def dead(url, dest):
+            calls.append(url)
+            if "/1/" in url:
+                raise OSError("Name or service not known")
+            dest.write_bytes(b"ok")
+
+        for _ in range(g.MAX_TRANSIENT_FAILURES - 1):
+            self.assertTrue(self.run_scan(ch, state, items, seen, dead))
+            self.assertNotIn("11", state)  # まだ位置は進まない
+        # 上限に達した回で恒久扱いになり、位置が最後まで進む
+        self.assertFalse(self.run_scan(ch, state, items, seen, dead))
+        self.assertEqual(state["11"], "3")
+        self.assertEqual(sorted(i["message_id"] for i in items), ["2", "3"])
+        # state を手で戻しても、失敗回数が残っているので再び止まらない（試行もしない）
+        before = len(calls)
+        rewound = {k: v for k, v in state.items() if k.startswith("__fail__:")}
+        self.assertFalse(self.run_scan(ch, rewound, items, seen, dead))
+        self.assertEqual(len(calls), before)
+
     def test_existing_file_is_not_downloaded_again(self):
         ch = FakeChannel(9, "x", [fake_msg(1)])
         calls = []
@@ -329,6 +417,14 @@ class ScanRetryTests(unittest.TestCase):
 # ---- 小さな関数 -----------------------------------------------------------
 
 class HelperTests(unittest.TestCase):
+    def test_proxy_env_detection(self):
+        from unittest import mock
+        with mock.patch.dict(g.os.environ, {}, clear=True):
+            self.assertFalse(g._proxy_env_set())
+            self.assertTrue(g._proxy_env_set({"HTTPS_PROXY": "http://proxy:8080"}))
+        with mock.patch.dict(g.os.environ, {"all_proxy": "socks5://127.0.0.1:1080"}, clear=True):
+            self.assertTrue(g._proxy_env_set())
+
     def test_safe_name(self):
         self.assertEqual(g._safe_name(".."), "channel")
         self.assertEqual(g._safe_name(" . . "), "channel")
@@ -533,7 +629,7 @@ class MainFlowTests(unittest.TestCase):
         g.download = flaky
         asyncio.run(g.main())  # 一時的な失敗はエラー終了にしない（次回再試行）
         state = json.loads((g.OUT / "state.json").read_text(encoding="utf-8"))
-        self.assertEqual(state, {"10": "100"})
+        self.assertEqual(state, {"10": "100", "__fail__:101:a.png": "1"})  # 失敗回数も保存される
         flaky.healed = True
         asyncio.run(g.main())
         index = json.loads((g.OUT / "index.json").read_text(encoding="utf-8"))

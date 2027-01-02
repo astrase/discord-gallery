@@ -33,6 +33,13 @@ pub struct Stats {
     pub with_content: usize,
 }
 
+/// 一時的な失敗がこの回数に達したら恒久扱い（消えたドメインで読み取り位置が永久に止まらないように）
+pub const MAX_TRANSIENT_FAILURES: u32 = 5;
+
+fn failure_count(state: &HashMap<String, String>, key: &str) -> u32 {
+    state.get(&format!("__fail__:{key}")).and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
 pub struct Scanner<'a> {
     pub api: &'a dyn Api,
     pub fetch: &'a dyn Fetch,
@@ -59,6 +66,7 @@ impl<'a> Scanner<'a> {
         items: &mut Vec<Item>,
         seen: &mut HashSet<String>,
         stats: &mut Stats,
+        state: &mut HashMap<String, String>,
     ) -> bool {
         let mid = msg["id"].as_str().unwrap_or("");
         let content = msg["content"].as_str().unwrap_or("");
@@ -120,20 +128,36 @@ impl<'a> Scanner<'a> {
                     continue;
                 }
             }
+            if failure_count(state, &key) >= MAX_TRANSIENT_FAILURES {
+                // 過去に上限まで失敗したものは試さずに飛ばす（state を手で戻しても再び止まらない。
+                // 再挑戦したい場合は state.json の __fail__: エントリを消す）
+                eprintln!("  skip {label}: {MAX_TRANSIENT_FAILURES}回失敗したため諦めます");
+                continue;
+            }
             if !dest.exists() {
                 match self.fetch.fetch(&url, &dest) {
                     Ok(()) => {}
                     Err(DlError::Permanent(e)) => {
+                        state.remove(&format!("__fail__:{key}"));
                         eprintln!("  skip {label}: {e}");
                         continue;
                     }
                     Err(DlError::Transient(e)) => {
-                        eprintln!("  skip {label}: {e}（次回再試行します）");
-                        need_retry = true;
+                        // DNS失敗・証明書エラー等は一時的な失敗として数える（回線断でも同じ
+                        // エラーになるため即・恒久にはしない）。上限で恒久扱いにして位置を進める
+                        let count = failure_count(state, &key) + 1;
+                        state.insert(format!("__fail__:{key}"), count.to_string());
+                        if count >= MAX_TRANSIENT_FAILURES {
+                            eprintln!("  skip {label}: {e}（{count}回失敗したため諦めます）");
+                        } else {
+                            eprintln!("  skip {label}: {e}（次回再試行します {count}/{MAX_TRANSIENT_FAILURES}）");
+                            need_retry = true;
+                        }
                         continue;
                     }
                 }
             }
+            state.remove(&format!("__fail__:{key}"));
             items.push(Item {
                 message_id: mid.into(),
                 filename,
@@ -203,7 +227,7 @@ impl<'a> Scanner<'a> {
                 if has_content {
                     stats.with_content += 1;
                 }
-                if self.process_message(msg, &chan.name, items, seen, stats) {
+                if self.process_message(msg, &chan.name, items, seen, stats, state) {
                     frozen = true;
                 }
                 if !frozen {
@@ -400,6 +424,33 @@ mod tests {
         let mut ids: Vec<_> = items.iter().map(|i| i.message_id.clone()).collect();
         ids.sort();
         assert_eq!(ids, vec!["1", "2", "3"]); // 3 は重複しない
+    }
+
+    #[test]
+    fn dead_link_gives_up_after_max_transient_failures() {
+        // 消えたドメインの直リンクで読み取り位置が永久に止まらないこと
+        let mut api = FakeApi::default();
+        api.messages.insert("10".into(), (1..=3).map(|i| msg(i, &format!("p{i}.png"), "")).collect());
+        let fetch = FakeFetch::default();
+        fetch.transient.borrow_mut().push("/1/".into());
+        let d = tmpdir("dead");
+        let (mut state, mut items, mut seen) = (HashMap::new(), Vec::new(), HashSet::new());
+        for _ in 0..MAX_TRANSIENT_FAILURES - 1 {
+            assert!(run(&api, &fetch, &d, &mut state, &mut items, &mut seen).unwrap());
+            assert!(!state.contains_key("10")); // まだ位置は進まない
+        }
+        // 上限に達した回で恒久扱いになり、位置が最後まで進む
+        assert!(!run(&api, &fetch, &d, &mut state, &mut items, &mut seen).unwrap());
+        assert_eq!(state["10"], "3");
+        let mut ids: Vec<_> = items.iter().map(|i| i.message_id.clone()).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["2", "3"]);
+        // state を手で戻しても、失敗回数が残っているので再び止まらない（試行もしない）
+        let mut rewound: HashMap<String, String> =
+            state.iter().filter(|(k, _)| k.starts_with("__fail__:")).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let before = fetch.calls.borrow().len();
+        assert!(!run(&api, &fetch, &d, &mut rewound, &mut items, &mut seen).unwrap());
+        assert_eq!(fetch.calls.borrow().len(), before);
     }
 
     #[test]
