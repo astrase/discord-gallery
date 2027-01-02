@@ -4,7 +4,7 @@
   2. python export_gallery.py
   3. gallery/index.html を開く（または python -m http.server で配信）
 """
-import asyncio, hashlib, html, ipaddress, json, logging, os, pathlib, re, socket
+import asyncio, hashlib, html, http.client, ipaddress, json, logging, os, pathlib, re, socket, time
 import urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timedelta
 import discord
@@ -18,18 +18,29 @@ MEDIA_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".webm", ".mov"}
 
 MAX_BYTES = 200 * 1024 * 1024      # 1ファイルの上限
 MAX_JSON_BYTES = 5 * 1024 * 1024   # 外部APIのJSON応答の上限
+DOWNLOAD_DEADLINE = 600            # 1ファイルのダウンロード全体の上限（秒）。少しずつ流す相手で止まらないように
+JSON_DEADLINE = 60                 # 外部APIのJSON取得全体の上限（秒）
 MISSKEY_HOSTS = {"misskey.io"}     # enrich で問い合わせてよい Misskey インスタンス（.env の MISSKEY_HOSTS で追加）
 TZ_OFFSET_HOURS = 9                # 日付表示のUTCからのずれ（.env の TZ_OFFSET_HOURS で変更）
 URL_RE = re.compile(r"https?://[^\s<>]+")
-_RESERVED_NAMES = {"con", "prn", "aux", "nul", *(f"com{n}" for n in range(1, 10)),
-                   *(f"lpt{n}" for n in range(1, 10))}
+_RESERVED_NAMES = {"con", "prn", "aux", "nul", "conin$", "conout$",
+                   *(f"com{n}" for n in range(0, 10)), *(f"lpt{n}" for n in range(0, 10))}
 
 
 def _safe_name(name):
-    """チャンネル名・スレッド名をフォルダ名に使える形にする（Windows予約名・末尾のドット/空白も除去）"""
-    safe = re.sub(r'[\\/:*?"<>|]', "_", name or "").strip(". ") or "channel"
+    """チャンネル名・スレッド名をフォルダ名に使える形にする。
+
+    Windows予約名・制御文字・末尾のドット/空白を処理し、長すぎる名前（日本語100文字の
+    スレッド名はUTF-8で300バイトになりフォルダを作れない）は、衝突しないよう
+    元の名前のハッシュを付けて100バイト以内に切り詰める。
+    """
+    safe = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]', "_", name or "").strip(". ") or "channel"
     if safe.split(".")[0].lower() in _RESERVED_NAMES:
         safe = "_" + safe
+    if len(safe.encode()) > 100:
+        digest = hashlib.sha1((name or "").encode()).hexdigest()[:8]
+        cut = safe.encode()[:91].decode("utf-8", "ignore").strip(". ") or "channel"
+        safe = f"{cut}-{digest}"
     return safe
 
 
@@ -42,50 +53,172 @@ class PermanentDownloadError(Exception):
     """やり直しても成功しない失敗（404・拒否・サイズ超過・内部アドレス宛など）"""
 
 
-def _check_public_host(host):
-    """ホストが公開アドレスにだけ解決されることを確認する。
+# ipaddress の is_global が True になる特殊レンジ（NAT64・サイトローカル・マルチキャスト等）も明示的に弾く
+_NON_PUBLIC_NETS = [ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+    "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16",
+    "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+    "::/128", "::1/128", "64:ff9b:1::/48", "100::/64", "2001::/32", "2001:2::/48", "2001:db8::/32",
+    "2001:20::/28", "3fff::/20", "5f00::/16", "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8",
+)]
+
+
+def _is_public_ip(ip):
+    """公開アドレスか。IPv4を埋め込む形式（射影・NAT64・6to4）は埋め込み先で判定する。"""
+    if isinstance(ip, ipaddress.IPv6Address):
+        embedded = ip.ipv4_mapped or ip.sixtofour
+        if embedded is None and ip in ipaddress.ip_network("64:ff9b::/96"):
+            embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        if embedded is not None:
+            return _is_public_ip(embedded)
+    return ip.is_global and not any(ip in net for net in _NON_PUBLIC_NETS
+                                    if net.version == ip.version)
+
+
+def _resolve_public(host, port):
+    """名前解決し、全アドレスが公開アドレスのときだけ接続先リストを返す。
+
     127.1 や 10進/16進表記、内部アドレスに解決されるDNS名も、実際に名前解決した結果で弾く。
-    （名前解決の失敗は OSError のまま通すので、一時的な失敗として再試行される）"""
+    （名前解決の失敗は OSError のまま通すので、一時的な失敗として再試行される）
+    """
     if not host:
         raise PermanentDownloadError("empty host")
-    for *_, sockaddr in socket.getaddrinfo(host, None):
+    addrs = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    for *_, sockaddr in addrs:
         ip = ipaddress.ip_address(sockaddr[0].split("%")[0])
-        if not ip.is_global:
+        if not _is_public_ip(ip):
             raise PermanentDownloadError(f"non-public address blocked: {host} -> {ip}")
+    return addrs
+
+
+def _check_public_host(host):
+    _resolve_public(host, None)
 
 
 def _check_url(url):
     parts = urllib.parse.urlparse(url)
     if parts.scheme not in ("http", "https"):
         raise PermanentDownloadError(f"scheme blocked: {parts.scheme or '(none)'}")
+    if parts.username or parts.password:
+        raise PermanentDownloadError("url credentials blocked")
+    try:
+        port = parts.port
+    except ValueError:
+        raise PermanentDownloadError("invalid port")
+    # 標準ポート以外は、公開IPの裏にある別サービスへの盲目的なGET（SSRF）になりうるので弾く
+    if port is not None and port != (443 if parts.scheme == "https" else 80):
+        raise PermanentDownloadError(f"non-standard port blocked: {port}")
     _check_public_host(parts.hostname)
 
 
+def _connect_pinned(host, port, timeout, source_address=None):
+    """検査した名前解決の結果そのものに接続する。
+
+    「検査してから urllib に再度名前解決させる」と、その間にDNSの答えを
+    内部アドレスへ差し替える攻撃（DNSリバインディング）が通ってしまうため、
+    接続直前に解決・検査し、その sockaddr へ直接つなぐ。
+    """
+    last_err = None
+    for family, socktype, proto, _, sockaddr in _resolve_public(host, port):
+        sock = socket.socket(family, socktype, proto)
+        try:
+            sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as e:
+            last_err = e
+            sock.close()
+    raise last_err if last_err else OSError(f"no address for {host}")
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = _connect_pinned(self.host, self.port, self.timeout, self.source_address)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        # 接続先IPは検査済みのものに固定し、TLSのSNI・証明書検証は元のホスト名で行う
+        raw = _connect_pinned(self.host, self.port, self.timeout, self.source_address)
+        self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_PinnedHTTPConnection, req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_PinnedHTTPSConnection, req, context=self._context)
+
+
 class _GuardedRedirect(urllib.request.HTTPRedirectHandler):
-    """リダイレクト先も毎回検査する"""
+    """リダイレクト先も毎回検査する（check が None のときは検査しない。テスト用）"""
     def __init__(self, check):
         self._check = check
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        self._check(newurl)
+        if self._check is not None:
+            self._check(newurl)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def download(url, dest, *, check=_check_url, max_bytes=MAX_BYTES):
+def _build_opener(check):
+    """プロキシ・file・ftp 等のハンドラを持たない opener を作る。
+
+    build_opener の既定では環境変数のプロキシが使われ、プロキシ側で名前解決されるため
+    公開アドレス検査を素通りできてしまう。check があるときは接続先IPも固定する。
+    """
+    opener = urllib.request.OpenerDirector()
+    if check is None:
+        opener.add_handler(urllib.request.HTTPHandler())
+        opener.add_handler(urllib.request.HTTPSHandler())
+    else:
+        opener.add_handler(_PinnedHTTPHandler())
+        opener.add_handler(_PinnedHTTPSHandler())
+    opener.add_handler(urllib.request.UnknownHandler())
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    opener.add_handler(_GuardedRedirect(check))
+    return opener
+
+
+def _looks_like_media(head):
+    """先頭バイトが既知の画像/動画形式か。
+
+    拡張子だけ .png で中身がHTMLのファイルを保存すると、ギャラリーをHTTP配信したときに
+    ブラウザのコンテンツスニッフィングでHTMLとして実行される恐れがあるため、
+    実体がメディアでないものは保存しない（拡張子と形式の不一致は許す）。
+    """
+    return (head.startswith(b"\x89PNG\r\n\x1a\n") or head.startswith(b"\xff\xd8\xff")
+            or head.startswith((b"GIF87a", b"GIF89a"))
+            or (head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+            or head[4:8] == b"ftyp"                       # mp4 / mov
+            or head.startswith(b"\x1a\x45\xdf\xa3"))      # webm (EBML)
+
+
+def download(url, dest, *, check=_check_url, max_bytes=MAX_BYTES, deadline=DOWNLOAD_DEADLINE):
     """サイズ上限付きの安全なダウンロード。
 
-    - 接続前とリダイレクトのたびに、宛先が公開アドレスか検査する
+    - 接続前とリダイレクトのたびに、宛先が公開アドレスか検査し、接続先IPを固定する
     - 一時ファイル(.part)に書いて、完了してから dest に置き換える（途中で切れたファイルを残さない）
     - Content-Length より短く切れた場合は失敗として扱う
+    - 全体の期限（deadline秒）を超えたら打ち切る（少しずつ流し続ける相手で止まらない）
+    - dest がメディア拡張子なら、中身が画像/動画でないものは保存しない
     - 4xx（408/429を除く）・サイズ超過・内部アドレス宛は PermanentDownloadError、
       それ以外（タイムアウト・5xx・切断）は一時的な失敗として元の例外を投げる
     """
     dest = pathlib.Path(dest)
-    check(url)
+    if check is not None:
+        check(url)
     part = dest.with_name(dest.name + ".part")
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    started = time.monotonic()
     try:
-        with urllib.request.build_opener(_GuardedRedirect(check)).open(req, timeout=60) as r:
+        with _build_opener(check).open(req, timeout=60) as r:
             length = r.headers.get("Content-Length")
             expected = int(length) if length and length.isdigit() else None
             if expected is not None and expected > max_bytes:
@@ -96,12 +229,18 @@ def download(url, dest, *, check=_check_url, max_bytes=MAX_BYTES):
                     chunk = r.read(1024 * 256)
                     if not chunk:
                         break
+                    if time.monotonic() - started > deadline:
+                        raise TimeoutError("download deadline exceeded")
                     total += len(chunk)
                     if total > max_bytes:
                         raise PermanentDownloadError("file too large")
                     f.write(chunk)
             if expected is not None and total != expected:
                 raise OSError(f"incomplete download ({total}/{expected} bytes)")
+        if dest.suffix.lower() in MEDIA_EXTS:
+            with open(part, "rb") as f:
+                if not _looks_like_media(f.read(16)):
+                    raise PermanentDownloadError("not a media file")
         part.replace(dest)
     except urllib.error.HTTPError as e:
         part.unlink(missing_ok=True)
@@ -196,7 +335,12 @@ async def process_message(msg, channel, items, seen, stats, dl=None):
         digest = hashlib.sha1(key.encode()).hexdigest()[:12]
         name = f"{digest}{ext}"
         dest = MEDIA / cdir / name
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            print(f"  skip {label}: {e}（次回再試行します）", flush=True)
+            need_retry = True
+            continue
         try:
             if not dest.exists():
                 await dl(url, dest)
@@ -243,6 +387,29 @@ async def scan_channel(channel, state, items, seen, stats, dl=None):
     return frozen
 
 
+def _migrate_legacy(items):
+    """旧形式 media/<file> を media/<channel>/<file> へ移行する。
+
+    index.json の file はそのまま信用しない。'../.env' のような値で
+    ギャラリーの外のファイルを中へ移動できてしまうため、media/ 直下の
+    安全なファイル名のときだけ移行する。
+    """
+    for i in items:
+        if not isinstance(i, dict):
+            continue
+        parts = str(i.get("file") or "").split("/")
+        if len(parts) != 2 or parts[0] != "media":
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", parts[1]) or ".." in parts[1]:
+            continue
+        new_rel = f"media/{_safe_name(i.get('channel'))}/{parts[1]}"
+        old_p, new_p = OUT / i["file"], OUT / new_rel
+        if old_p.exists() and not new_p.exists():
+            new_p.parent.mkdir(parents=True, exist_ok=True)
+            old_p.rename(new_p)
+        i["file"] = new_rel
+
+
 async def main():
     global MISSKEY_HOSTS, TZ_OFFSET_HOURS
     env = load_env()
@@ -254,8 +421,10 @@ async def main():
     MISSKEY_HOSTS = {"misskey.io"} | {h.strip().lower() for h in (env.get("MISSKEY_HOSTS") or "").split(",") if h.strip()}
     try:
         TZ_OFFSET_HOURS = float(env.get("TZ_OFFSET_HOURS") or 9)
+        if not -14 <= TZ_OFFSET_HOURS <= 14:
+            raise ValueError
     except ValueError:
-        raise SystemExit(".env の TZ_OFFSET_HOURS は数字で書いてください（例: 9）")
+        raise SystemExit(".env の TZ_OFFSET_HOURS は -14〜14 の数字で書いてください（例: 9）")
     force_enrich = (env.get("REENRICH") or "").lower() in ("1", "true", "yes")
 
     MEDIA.mkdir(parents=True, exist_ok=True)
@@ -263,6 +432,8 @@ async def main():
     state_path = OUT / "state.json"
     items = _load_json(index_path, [])
     state = _load_json(state_path, {})
+    if not isinstance(items, list) or not isinstance(state, dict):
+        raise SystemExit("gallery/index.json か state.json の形式が壊れています。退避または削除してから再実行してください")
     seen = {i["message_id"] + ":" + i["filename"] for i in items}
 
     intents = discord.Intents.default()
@@ -280,16 +451,7 @@ async def main():
     async def export_all():
         nonlocal failed
         stats = {"added": 0, "scanned": 0, "attach_seen": 0, "embed_seen": 0}
-        # 旧形式 media/<file> を media/<channel>/<file> へ移行
-        for i in items:
-            parts = i["file"].split("/")
-            if len(parts) == 2:
-                new_rel = f"media/{_safe_name(i['channel'])}/{parts[1]}"
-                old_p, new_p = OUT / i["file"], OUT / new_rel
-                if old_p.exists() and not new_p.exists():
-                    new_p.parent.mkdir(parents=True, exist_ok=True)
-                    old_p.rename(new_p)
-                i["file"] = new_rel
+        _migrate_legacy(items)
         channels = []
         for gid in guild_ids:
             guild = client.get_guild(gid)
@@ -366,18 +528,42 @@ async def main():
         raise SystemExit(1)
 
 
+API_HOSTS = {"danbooru.donmai.us", "www.pixiv.net", "public.api.bsky.app"}
+
+
+def _check_api_url(url):
+    """enrich の問い合わせ先は、既知のAPIホスト（+許可したMisskey）だけに限る。
+
+    リダイレクト先も同じ検査を通すので、API側のオープンリダイレクト等で
+    任意の公開ホストへ問い合わせさせられることはない。
+    """
+    parts = urllib.parse.urlparse(url)
+    if parts.scheme != "https" or (parts.hostname or "").lower() not in API_HOSTS | MISSKEY_HOSTS:
+        raise PermanentDownloadError(f"api host blocked: {parts.hostname or '(none)'}")
+    _check_url(url)
+
+
 def _get_json(url, data=None, headers=None):
     h = {"User-Agent": "Mozilla/5.0 discord-gallery/0.4"}
     if headers: h.update(headers)
     body = json.dumps(data).encode() if data is not None else None
     if body: h["Content-Type"] = "application/json"
-    _check_url(url)
+    _check_api_url(url)
     req = urllib.request.Request(url, data=body, headers=h)
-    with urllib.request.build_opener(_GuardedRedirect(_check_url)).open(req, timeout=30) as r:
-        raw = r.read(MAX_JSON_BYTES + 1)
-    if len(raw) > MAX_JSON_BYTES:
-        raise ValueError("response too large")
-    return json.loads(raw)
+    started = time.monotonic()
+    chunks, total = [], 0
+    with _build_opener(_check_api_url).open(req, timeout=30) as r:
+        while True:
+            chunk = r.read(1024 * 64)
+            if not chunk:
+                break
+            if time.monotonic() - started > JSON_DEADLINE:
+                raise TimeoutError("json deadline exceeded")
+            total += len(chunk)
+            if total > MAX_JSON_BYTES:
+                raise ValueError("response too large")
+            chunks.append(chunk)
+    return json.loads(b"".join(chunks))
 
 
 SNS_RE = re.compile(
@@ -387,6 +573,24 @@ SNS_RE = re.compile(
 
 def _sns_from_text(text):
     return SNS_RE.findall(text or "")
+
+
+def _clean_artist_url(url):
+    """外部API由来の作家URLを、ギャラリーのリンクとして安全なものだけに絞る。
+
+    javascript: 等のスキーム、認証情報付き（https://x.com@evil.example のような
+    ホスト偽装）、バックスラッシュ（ブラウザが / と解釈してホストが変わる）を弾く。
+    """
+    if not isinstance(url, str) or not url or len(url) > 2048:
+        return None
+    if any(c in url for c in "\\ \t\r\n") or any(ord(c) < 0x20 for c in url):
+        return None
+    parts = urllib.parse.urlparse(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None
+    if parts.username or parts.password:
+        return None
+    return url
 
 def enrich(items, checkpoint=None, force=False):
     """Danbooru/Pixiv/Misskey/Bluesky/Xからタグと作家SNSを取得（取得済みスキップ）"""
@@ -428,7 +632,7 @@ def enrich(items, checkpoint=None, force=False):
                         if name and name not in i["tags"]:
                             i["tags"].append(name)
                     uid = body.get("userId")
-                    if uid:
+                    if uid and str(uid).isdigit():
                         i["artist_urls"].append(f"https://www.pixiv.net/users/{uid}")
                         prof = _get_json(f"https://www.pixiv.net/ajax/user/{uid}?full=1",
                                          headers={"Referer": "https://www.pixiv.net/"})
@@ -448,14 +652,14 @@ def enrich(items, checkpoint=None, force=False):
                         if tag not in i["tags"]:
                             i["tags"].append(tag)
                     user = note.get("user") or {}
-                    if user.get("username"):
+                    if re.fullmatch(r"[\w.-]+", user.get("username") or "") and user.get("id"):
                         i["artist_urls"].append(f"https://{host}/@{user['username']}")
                         prof = _get_json(f"https://{host}/api/users/show", {"userId": user["id"]})
                         for f in prof.get("fields") or []:
                             i["artist_urls"] += _sns_from_text(f.get("value") or "")
                         i["artist_urls"] += _sns_from_text(prof.get("description") or "")
                     time.sleep(0.5); continue
-                m = re.search(r"bsky\.app/profile/([^/]+)/post/([\w]+)", url)
+                m = re.search(r"bsky\.app/profile/([A-Za-z0-9._:-]+)/post/([\w]+)", url)
                 if m:
                     handle = m.group(1)
                     i["artist_urls"].append(f"https://bsky.app/profile/{handle}")
@@ -465,7 +669,7 @@ def enrich(items, checkpoint=None, force=False):
                     for tag in re.findall(r"#([^\s#]+)", prof.get("description") or ""):
                         pass
                     time.sleep(0.5); continue
-                m = re.search(r"(?:x|twitter)\.com/([^/]+)/status/", url)
+                m = re.search(r"(?:x|twitter)\.com/([A-Za-z0-9_]{1,15})/status/", url)
                 if m and m.group(1) not in ("i", "home", "search"):
                     u = f"https://x.com/{m.group(1)}"
                     if u not in i["artist_urls"]:
@@ -473,10 +677,11 @@ def enrich(items, checkpoint=None, force=False):
             except Exception as e:
                 failed = True
                 print(f"  enrich skip {url[:70]}: {e}", flush=True)
-        # 発見したSNSプロフィール欄も調べ、別SNSリンクを辿る（1階層）
-        for u in list(i["artist_urls"]):
+        # 発見したSNSプロフィール欄も調べ、別SNSリンクを辿る（1階層）。
+        # 外部API由来のURLが大量にあっても問い合わせが際限なく増えないよう件数を絞る
+        for u in list(i["artist_urls"])[:50]:
             try:
-                m = re.search(r"bsky\.app/profile/([^/]+)", u)
+                m = re.search(r"bsky\.app/profile/([A-Za-z0-9._:-]+)", u)
                 if m:
                     prof = _get_json("https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile"
                                      f"?actor={urllib.parse.quote(m.group(1))}")
@@ -504,7 +709,9 @@ def enrich(items, checkpoint=None, force=False):
             except Exception as e:
                 failed = True
                 print(f"  profile scan skip {u[:70]}: {e}", flush=True)
-        i["artist_urls"] = list(dict.fromkeys(i["artist_urls"]))
+        i["artist_urls"] = list(dict.fromkeys(
+            u for u in (_clean_artist_url(u) for u in i["artist_urls"]) if u))[:50]
+        i["tags"] = list(dict.fromkeys(t for t in i["tags"] if isinstance(t, str)))[:200]
         if not failed:
             i["enriched_v"] = 4  # 失敗分は次回再試行（成功扱いにしない）
         done += 1
@@ -543,6 +750,8 @@ def write_html(items):
         for c, n in channels.most_common())
     page = f"""<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' file: data:; media-src 'self' file:; connect-src 'none'; base-uri 'none'; form-action 'none'">
 <title>Discord Gallery</title><style>
 *{{box-sizing:border-box}}body{{background:#0f1117;color:#e6e9f0;font-family:"Segoe UI","Yu Gothic UI",sans-serif;margin:0}}
 header{{position:sticky;top:0;z-index:60;display:flex;align-items:center;gap:16px;padding:10px 20px;background:#14171f;border-bottom:1px solid #262c39}}
@@ -621,7 +830,7 @@ small{{color:#9aa4b5}}
 <div class="panel"><h3>関連作品（同じチャンネル）</h3><div class="related" id="detail-related"></div></div>
 </div></div></div>
 <div id="lightbox"><button id="lightbox-close">&#10005;</button><img id="lightbox-img"></div>
-<script>const ITEMS={json.dumps(items, ensure_ascii=False).replace('<', chr(92)+'u003c').replace('>', chr(92)+'u003e').replace('&', chr(92)+'u0026')};</script>
+<script>const ITEMS={json.dumps(items, ensure_ascii=False).replace('<', chr(92)+'u003c').replace('>', chr(92)+'u003e').replace('&', chr(92)+'u0026').replace(chr(0x2028), chr(92)+'u2028').replace(chr(0x2029), chr(92)+'u2029')};</script>
 <script>
 const sidebar=document.getElementById('sidebar'),overlay=document.getElementById('overlay');
 const toggle=o=>{{sidebar.classList.toggle('open',o);overlay.classList.toggle('open',o)}};
@@ -664,26 +873,28 @@ function openDetail(idx){{
     +'<div style="color:#9aa4b5;font-size:13px;margin-top:6px">'+esc(i.created_at.slice(0,10))+'</div>'
     +'<p style="word-break:break-all">'+esc(i.content||i.filename)+'</p>';
   const snsName=u=>{{
-    if(/x[.]com|twitter[.]com/.test(u))return 'X';
-    if(/misskey|mstdn|mastodon|fedibird/.test(u))return 'Misskey/Fediverse';
-    if(/bsky[.]app/.test(u))return 'Bluesky';
-    if(/pixiv[.]net/.test(u))return 'Pixiv';
-    if(/fanbox[.]cc/.test(u))return 'FANBOX';
-    if(/fantia[.]jp/.test(u))return 'Fantia';
-    if(/skeb[.]jp/.test(u))return 'Skeb';
-    if(/youtube[.]com/.test(u))return 'YouTube';
-    if(/nicovideo[.]jp/.test(u))return 'ニコニコ';
-    if(/booth[.]pm/.test(u))return 'BOOTH';
-    try{{return new URL(u).hostname}}catch(e){{return u}}
+    let h='';try{{h=new URL(u).hostname.toLowerCase()}}catch(e){{return u}}
+    const is=(...ds)=>ds.some(d=>h===d||h.endsWith('.'+d));
+    if(is('x.com','twitter.com'))return 'X';
+    if(is('bsky.app'))return 'Bluesky';
+    if(is('pixiv.net'))return 'Pixiv';
+    if(is('fanbox.cc'))return 'FANBOX';
+    if(is('fantia.jp'))return 'Fantia';
+    if(is('skeb.jp'))return 'Skeb';
+    if(is('youtube.com','youtu.be'))return 'YouTube';
+    if(is('nicovideo.jp'))return 'ニコニコ';
+    if(is('booth.pm'))return 'BOOTH';
+    if(/(^|[.])misskey[.]|(^|[.])(mstdn|mastodon|fedibird)[.]/.test(h))return 'Misskey/Fediverse';
+    return h;
   }};
   const sns=[...(i.artist_urls||[])];
   (i.source_urls||[]).forEach(u=>{{
-    const m=u.match(/https?:[/][/](?:x|twitter)[.]com[/]([^/]+)/);
+    const m=u.match(/https?:[/][/](?:x|twitter)[.]com[/]([A-Za-z0-9_]{{1,15}})(?:[/]|$)/);
     if(m&&!['i','home','search'].includes(m[1]))sns.push('https://x.com/'+m[1]);
   }});
   const snsUniq=[...new Set(sns)].filter(u=>{{try{{return ['http:','https:'].includes(new URL(u).protocol)}}catch(e){{return false}}}});
   document.getElementById('detail-sns').innerHTML=snsUniq.length
-    ?snsUniq.map(u=>'<a class="sns-link" href="'+esc(u)+'" target="_blank" rel="noopener">'+esc(snsName(u))+'</a>').join('')
+    ?snsUniq.map(u=>'<a class="sns-link" href="'+esc(u)+'" target="_blank" rel="noopener noreferrer">'+esc(snsName(u))+'</a>').join('')
     :'<span style="color:#9aa4b5">取得できず（Danbooru作家情報なし）</span>';
   const works=ITEMS.map((x,j)=>[x,j]).filter(([x,j])=>j!==idx&&i.artist&&x.artist===i.artist&&!/[.](mp4|webm|mov)$/.test(x.file));
   document.getElementById('detail-works-title').textContent=
@@ -699,7 +910,7 @@ function openDetail(idx){{
   }};
   const src=(i.source_urls||[]).filter(u=>{{try{{return ['http:','https:'].includes(new URL(u).protocol)}}catch(e){{return false}}}});
   document.getElementById('detail-sources').innerHTML=src.length
-    ?src.map(u=>'<a class="src-link" href="'+esc(u)+'" target="_blank" rel="noopener">'+esc(u)+'</a>').join('')
+    ?src.map(u=>'<a class="src-link" href="'+esc(u)+'" target="_blank" rel="noopener noreferrer">'+esc(u)+'</a>').join('')
     :'<span style="color:#9aa4b5">なし</span>';
   const tags=i.tags||[];
   document.getElementById('detail-tags').innerHTML=tags.length

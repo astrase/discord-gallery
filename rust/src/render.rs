@@ -146,6 +146,8 @@ mod tests {
         assert!(!page.contains("</script><script>alert(1)"));
         assert!(page.contains("\\u003c/script\\u003e"));
         assert!(page.contains("\\u2028"));
+        assert!(page.contains("Content-Security-Policy"));
+        assert!(page.contains("rel=\"noopener noreferrer\""));
     }
 
     #[test]
