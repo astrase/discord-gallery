@@ -5,9 +5,11 @@ use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const MAX_BYTES: u64 = 200 * 1024 * 1024;
+/// 1ファイルのダウンロード全体の上限。少しずつ流し続ける相手で止まらないようにする
+const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(600);
 
 /// ダウンロードの失敗。`Permanent` はやり直しても成功しない失敗（404・サイズ超過・内部アドレス宛など）、
 /// `Transient` はやり直す価値のある失敗（タイムアウト・5xx・切断など）。
@@ -56,6 +58,7 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
         || o[0] == 0 // 0.0.0.0/8
         || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 CGNAT（Tailscale など）
         || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99) // 192.88.99.0/24（6to4リレー、廃止）
         || (o[0] == 198 && (o[1] & 0xfe) == 18) // 198.18.0.0/15
         || o[0] >= 240) // 240.0.0.0/4 予約
 }
@@ -73,7 +76,7 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
                 Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
             };
             if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
-                return is_public_v4(embedded(s[6], s[7])); // NAT64
+                return is_public_v4(embedded(s[6], s[7])); // NAT64（64:ff9b::/96）
             }
             if s[0] == 0x2002 {
                 return is_public_v4(embedded(s[1], s[2])); // 6to4
@@ -82,6 +85,13 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || s[..6] == [0, 0, 0, 0, 0, 0] // ::/96（IPv4互換）
+                || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1) // 64:ff9b:1::/48 ローカル用NAT64（埋め込み位置が一定でない）
+                || (s[0] == 0x0100 && s[1..4] == [0, 0, 0]) // 100::/64 破棄用
+                || (s[0] == 0x2001 && s[1] == 0) // 2001::/32 Teredo（埋め込み先が内部でも通ってしまう）
+                || (s[0] == 0x2001 && s[1] == 0x0002) // 2001:2::/48 ベンチマーク用
+                || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020) // 2001:20::/28 ORCHIDv2
+                || (s[0] == 0x3fff && s[1] < 0x1000) // 3fff::/20 ドキュメント用
+                || s[0] == 0x5f00 // 5f00::/16 SRv6
                 || (s[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
                 || (s[0] & 0xffc0) == 0xfe80 // fe80::/10 リンクローカル
                 || (s[0] & 0xffc0) == 0xfec0 // fec0::/10 サイトローカル（廃止）
@@ -98,6 +108,14 @@ pub fn check_url(url: &reqwest::Url, guard: &Guard) -> Result<(), String> {
     }
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!("scheme blocked: {}", url.scheme()));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("url credentials blocked".to_string());
+    }
+    // 標準ポート以外は、公開IPの裏にある別サービスへの盲目的なGET（SSRF）になりうるので弾く。
+    // Url::port() は標準ポートのとき None を返すので、Some はすべて非標準ポート
+    if let Some(port) = url.port() {
+        return Err(format!("non-standard port blocked: {port}"));
     }
     let host = url.host_str().ok_or_else(|| "empty host".to_string())?;
     // URLパーサーが 127.1・10進・16進表記を 127.0.0.1 に正規化済みの値が入る。IPv6は [ ] で囲まれる
@@ -167,6 +185,10 @@ pub fn build_client(guard: &Guard) -> reqwest::blocking::Client {
     reqwest::blocking::Client::builder()
         .user_agent("discord-gallery-rust/0.2")
         .connect_timeout(Duration::from_secs(15))
+        // 無通信のまま止まらないための全体の上限（ダウンロード側の期限より少し長く）
+        .timeout(DOWNLOAD_DEADLINE + Duration::from_secs(60))
+        // 環境変数のプロキシ経由だとプロキシ側で名前解決され、公開アドレス検査を素通りできる
+        .no_proxy()
         .redirect(policy)
         .dns_resolver(Arc::new(PublicOnlyResolver))
         .build()
@@ -186,6 +208,8 @@ fn classify_send_error(e: &reqwest::Error) -> DlError {
         || msg.contains("scheme blocked")
         || msg.contains("too many redirects")
         || msg.contains("empty host")
+        || msg.contains("url credentials blocked")
+        || msg.contains("non-standard port blocked")
     {
         DlError::Permanent(msg)
     } else {
@@ -202,16 +226,45 @@ pub fn download(
     download_with_limit(client, guard, url, dest, MAX_BYTES)
 }
 
+/// 先頭バイトが既知の画像/動画形式か。
+/// 拡張子だけ .png で中身がHTMLのファイルを保存すると、ギャラリーをHTTP配信したときに
+/// ブラウザのコンテンツスニッフィングでHTMLとして実行される恐れがあるため、
+/// 実体がメディアでないものは保存しない（拡張子と形式の不一致は許す）。
+fn looks_like_media(head: &[u8]) -> bool {
+    head.starts_with(b"\x89PNG\r\n\x1a\n")
+        || head.starts_with(b"\xff\xd8\xff")
+        || head.starts_with(b"GIF87a")
+        || head.starts_with(b"GIF89a")
+        || (head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP")
+        // mp4 / mov（ftyp で始まらない古い QuickTime 等も、先頭ボックスの種類で許す）
+        || (head.len() >= 8
+            && matches!(&head[4..8], b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide" | b"pnot"))
+        || head.starts_with(b"\x1a\x45\xdf\xa3") // webm (EBML)
+}
+
 /// 安全なダウンロード。
 /// - 接続前にURLを検査し、リダイレクト・名前解決は `build_client` 側で検査する
 /// - `.part` に書き、完了してから `dest` に置き換える（途中で切れたファイルを残さない）
 /// - サイズ上限はストリーミング中に強制する（Content-Length が無くても超えたら止める）
+/// - 全体の期限を超えたら打ち切る（少しずつ流し続ける相手で止まらない）
+/// - dest がメディア拡張子なら、中身が画像/動画でないものは保存しない
 pub fn download_with_limit(
     client: &reqwest::blocking::Client,
     guard: &Guard,
     url: &str,
     dest: &Path,
     max_bytes: u64,
+) -> Result<(), DlError> {
+    download_inner(client, guard, url, dest, max_bytes, DOWNLOAD_DEADLINE)
+}
+
+fn download_inner(
+    client: &reqwest::blocking::Client,
+    guard: &Guard,
+    url: &str,
+    dest: &Path,
+    max_bytes: u64,
+    deadline: Duration,
 ) -> Result<(), DlError> {
     let parsed = reqwest::Url::parse(url).map_err(|e| DlError::Permanent(e.to_string()))?;
     check_url(&parsed, guard).map_err(DlError::Permanent)?;
@@ -235,10 +288,24 @@ pub fn download_with_limit(
             return Err(DlError::Permanent("file too large".into()));
         }
         let mut file = fs::File::create(&part).map_err(|e| DlError::Transient(e.to_string()))?;
+        let started = Instant::now();
         let mut limited = resp.take(max_bytes + 1);
-        let written = io::copy(&mut limited, &mut file).map_err(|e| DlError::Transient(e.to_string()))?;
-        if written > max_bytes {
-            return Err(DlError::Permanent("file too large".into()));
+        let mut written: u64 = 0;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = limited.read(&mut buf).map_err(|e| DlError::Transient(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            if started.elapsed() > deadline {
+                return Err(DlError::Transient("download deadline exceeded".into()));
+            }
+            written += n as u64;
+            if written > max_bytes {
+                return Err(DlError::Permanent("file too large".into()));
+            }
+            io::Write::write_all(&mut file, &buf[..n])
+                .map_err(|e| DlError::Transient(e.to_string()))?;
         }
         if let Some(len) = expected {
             if written != len {
@@ -246,6 +313,16 @@ pub fn download_with_limit(
             }
         }
         drop(file);
+        let ext = dest.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if crate::model::MEDIA_EXTS.contains(&ext.as_str()) {
+            let mut head = [0u8; 16];
+            let n = fs::File::open(&part)
+                .and_then(|mut f| f.read(&mut head))
+                .map_err(|e| DlError::Transient(e.to_string()))?;
+            if !looks_like_media(&head[..n]) {
+                return Err(DlError::Permanent("not a media file".into()));
+            }
+        }
         fs::rename(&part, dest).map_err(|e| DlError::Transient(e.to_string()))
     })();
     if result.is_err() {
@@ -278,6 +355,11 @@ mod tests {
             "http://192.168.1.1/a.png", "http://169.254.169.254/latest/meta-data",
             "http://100.64.0.1/a.png", "http://100.127.255.254/a.png", "http://198.18.0.1/a.png",
             "http://224.0.0.1/a.png", "http://255.255.255.255/a.png", "http://240.0.0.1/a.png",
+            "http://[64:ff9b:1::7f00:1]/a.png", "http://[2001:0:7f00:1::1]/a.png",
+            "http://[100::1]/a.png", "http://[2001:2::1]/a.png", "http://[2001:20::1]/a.png",
+            "http://[3fff::1]/a.png", "http://[5f00::1]/a.png", "http://192.88.99.1/a.png",
+            "http://93.184.216.34:2375/a.png", "https://93.184.216.34:8443/a.png",
+            "http://user:pass@93.184.216.34/a.png",
         ] {
             assert!(check_url(&url(u), &g).is_err(), "should be blocked: {u}");
         }
@@ -363,12 +445,53 @@ mod tests {
 
     #[test]
     fn download_success_replaces_part_file() {
-        let port = serve(|_, s| ok(s, b"PNGDATA"));
+        let port = serve(|_, s| ok(s, b"\x89PNG\r\n\x1a\nDATA"));
         let g = local_guard(port);
         let d = tmpdir("ok");
         download(&build_client(&g), &g, &format!("http://127.0.0.1:{port}/a.png"), &d.join("f.png")).unwrap();
-        assert_eq!(fs::read(d.join("f.png")).unwrap(), b"PNGDATA");
+        assert_eq!(fs::read(d.join("f.png")).unwrap(), b"\x89PNG\r\n\x1a\nDATA");
         assert_eq!(files(&d), vec!["f.png"]);
+    }
+
+    #[test]
+    fn mp4_mov_without_ftyp_head_box_is_media() {
+        // ftyp で始まらない古い QuickTime 等（wide/moov/mdat/free/skip/pnot 先頭）も保存できる
+        for bx in [b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot"] {
+            let mut head = b"\x00\x00\x00\x18".to_vec();
+            head.extend_from_slice(bx);
+            head.extend_from_slice(b"DATA");
+            assert!(looks_like_media(&head), "{bx:?}");
+        }
+        assert!(!looks_like_media(b"<html><script>alert(1)</script>"));
+    }
+
+    #[test]
+    fn html_disguised_as_png_is_not_saved() {
+        let port = serve(|_, s| ok(s, b"<html><script>alert(1)</script></html>"));
+        let g = local_guard(port);
+        let d = tmpdir("html");
+        let r = download(&build_client(&g), &g, &format!("http://127.0.0.1:{port}/a.png"), &d.join("f.png"));
+        assert!(matches!(r, Err(DlError::Permanent(_))), "{r:?}");
+        assert!(files(&d).is_empty(), "{:?}", files(&d));
+    }
+
+    #[test]
+    fn slow_drip_hits_the_deadline() {
+        let port = serve(|_, s| {
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n");
+            let _ = s.write_all(b"x");
+            let _ = s.flush();
+            std::thread::sleep(Duration::from_millis(400));
+            let _ = s.write_all(&vec![b'y'; 99]);
+        });
+        let g = local_guard(port);
+        let d = tmpdir("drip");
+        let r = download_inner(
+            &build_client(&g), &g, &format!("http://127.0.0.1:{port}/a.bin"), &d.join("f.bin"),
+            MAX_BYTES, Duration::from_millis(100),
+        );
+        assert!(matches!(r, Err(DlError::Transient(_))), "{r:?}");
+        assert!(files(&d).is_empty(), "{:?}", files(&d));
     }
 
     #[test]

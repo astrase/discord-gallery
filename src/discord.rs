@@ -4,9 +4,12 @@
 //! Developer Portal でオンにしていないと、他人の投稿の content / embeds / attachments が空で返る。
 use serde_json::Value;
 use std::collections::HashSet;
+use std::io::Read;
 use std::time::Duration;
 
 pub const API_BASE: &str = "https://discord.com/api/v10";
+/// API応答の上限（メッセージ100件分でも十分収まる大きさ）
+const MAX_API_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum ApiError {
@@ -38,10 +41,22 @@ impl Discord {
         let client = reqwest::blocking::Client::builder()
             .user_agent("discord-gallery-rust/0.2")
             .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(60))
+            // APIはリダイレクトしない。追跡するとトークン付きリクエストの宛先や
+            // 応答の出所が discord.com 以外になりうるので、3xx はエラーとして扱う
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("client");
         Discord { client, token }
     }
+}
+
+/// Retry-After の待ち時間。異常な値（負数・無限大・巨大な秒数）で
+/// panic したり際限なく待ったりしないよう 0〜60秒に収める。
+fn retry_wait(header: Option<&str>) -> Duration {
+    let secs = header.and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0);
+    let secs = if secs.is_finite() { secs.clamp(0.0, 60.0) } else { 1.0 };
+    Duration::from_secs_f64(secs + 0.1)
 }
 
 impl Api for Discord {
@@ -61,13 +76,10 @@ impl Api for Discord {
                 if rate_limited > 20 {
                     return Err(ApiError::Http(429));
                 }
-                let wait = resp
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .unwrap_or(1.0);
-                std::thread::sleep(Duration::from_secs_f64(wait + 0.1));
+                let wait = retry_wait(
+                    resp.headers().get("retry-after").and_then(|v| v.to_str().ok()),
+                );
+                std::thread::sleep(wait);
                 continue;
             }
             if status >= 500 && server_errors < 3 {
@@ -78,7 +90,15 @@ impl Api for Discord {
             if !(200..300).contains(&status) {
                 return Err(ApiError::Http(status));
             }
-            return resp.json().map_err(|e| ApiError::Other(e.to_string()));
+            // 応答を際限なくメモリへ読み込まない
+            let mut raw = Vec::new();
+            resp.take(MAX_API_BYTES + 1)
+                .read_to_end(&mut raw)
+                .map_err(|e| ApiError::Other(e.to_string()))?;
+            if raw.len() as u64 > MAX_API_BYTES {
+                return Err(ApiError::Other("api response too large".into()));
+            }
+            return serde_json::from_slice(&raw).map_err(|e| ApiError::Other(e.to_string()));
         }
     }
 }
@@ -96,6 +116,26 @@ fn s(v: &Value) -> String {
     v.as_str().unwrap_or("").to_string()
 }
 
+/// DiscordのID（snowflake）らしい文字列か。API応答由来のIDをそのままURLパスへ
+/// 埋め込むため、数字以外が混ざったものは使わない（パス改変の防止）。
+pub fn is_snowflake(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// クエリ値をパーセントエンコードする（& や = で別パラメータを差し込めないように）
+fn encode_query(value: &str) -> String {
+    let mut out = String::new();
+    for b in value.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'~' | b'-' | b':' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 /// アーカイブ済みの公開スレッド（フォーラムの投稿を含む）を集める。
 /// 権限が無いチャンネルでは失敗するのが普通なので、エラーは静かに無視する。
 fn archived_threads(api: &dyn Api, parent_id: &str) -> Vec<Chan> {
@@ -104,12 +144,15 @@ fn archived_threads(api: &dyn Api, parent_id: &str) -> Vec<Chan> {
     for _ in 0..200 {
         let mut path = format!("/channels/{parent_id}/threads/archived/public?limit=100");
         if let Some(b) = &before {
-            path.push_str(&format!("&before={}", b.replace('+', "%2B")));
+            path.push_str(&format!("&before={}", encode_query(b)));
         }
         let Ok(v) = api.get(&path) else { break };
         let threads = v["threads"].as_array().cloned().unwrap_or_default();
         for t in &threads {
-            out.push(Chan { id: s(&t["id"]), name: s(&t["name"]), explicit: false });
+            let id = s(&t["id"]);
+            if is_snowflake(&id) {
+                out.push(Chan { id, name: s(&t["name"]), explicit: false });
+            }
         }
         let last = threads.last().and_then(|t| t["thread_metadata"]["archive_timestamp"].as_str());
         match (v["has_more"].as_bool().unwrap_or(false), last) {
@@ -133,6 +176,10 @@ pub fn discover_channels(
     let mut chans: Vec<Chan> = Vec::new();
     let mut had_error = false;
     for gid in guild_ids {
+        if !is_snowflake(gid) {
+            had_error = true;
+            continue;
+        }
         let list = match api.get(&format!("/guilds/{gid}/channels")) {
             Ok(Value::Array(list)) => list,
             Ok(_) => continue,
@@ -145,6 +192,9 @@ pub fn discover_channels(
         for ch in &list {
             let ty = ch["type"].as_u64().unwrap_or(99);
             let id = s(&ch["id"]);
+            if !is_snowflake(&id) {
+                continue;
+            }
             if matches!(ty, 0 | 5) {
                 chans.push(Chan { id: id.clone(), name: s(&ch["name"]), explicit: false });
             }
@@ -155,7 +205,10 @@ pub fn discover_channels(
         match api.get(&format!("/guilds/{gid}/threads/active")) {
             Ok(v) => {
                 for t in v["threads"].as_array().into_iter().flatten() {
-                    chans.push(Chan { id: s(&t["id"]), name: s(&t["name"]), explicit: false });
+                    let id = s(&t["id"]);
+                    if is_snowflake(&id) {
+                        chans.push(Chan { id, name: s(&t["name"]), explicit: false });
+                    }
                 }
             }
             Err(e) => {
@@ -165,6 +218,10 @@ pub fn discover_channels(
         }
     }
     for cid in channel_ids {
+        if !is_snowflake(cid) {
+            had_error = true;
+            continue;
+        }
         match api.get(&format!("/channels/{cid}")) {
             Ok(ch) => {
                 let ty = ch["type"].as_u64().unwrap_or(0);
@@ -197,4 +254,29 @@ pub fn discover_channels(
         out.push(c);
     }
     (out, had_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_wait_is_clamped() {
+        assert_eq!(retry_wait(Some("2")), Duration::from_secs_f64(2.1));
+        assert_eq!(retry_wait(Some("99999")), Duration::from_secs_f64(60.1));
+        assert_eq!(retry_wait(Some("-5")), Duration::from_secs_f64(0.1));
+        assert_eq!(retry_wait(Some("inf")), Duration::from_secs_f64(1.1));
+        assert_eq!(retry_wait(Some("abc")), Duration::from_secs_f64(1.1));
+        assert_eq!(retry_wait(None), Duration::from_secs_f64(1.1));
+    }
+
+    #[test]
+    fn snowflake_and_query_encoding() {
+        assert!(is_snowflake("123456789012345678"));
+        assert!(!is_snowflake(""));
+        assert!(!is_snowflake("../../users/@me"));
+        assert!(!is_snowflake("123&limit=1"));
+        assert_eq!(encode_query("2026-01-01T00:00:00+00:00"), "2026-01-01T00:00:00%2B00:00");
+        assert_eq!(encode_query("x&limit=1#y"), "x%26limit%3D1%23y");
+    }
 }
