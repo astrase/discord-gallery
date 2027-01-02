@@ -236,7 +236,9 @@ fn looks_like_media(head: &[u8]) -> bool {
         || head.starts_with(b"GIF87a")
         || head.starts_with(b"GIF89a")
         || (head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP")
-        || (head.len() >= 8 && &head[4..8] == b"ftyp") // mp4 / mov
+        // mp4 / mov（ftyp で始まらない古い QuickTime 等も、先頭ボックスの種類で許す）
+        || (head.len() >= 8
+            && matches!(&head[4..8], b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide" | b"pnot"))
         || head.starts_with(b"\x1a\x45\xdf\xa3") // webm (EBML)
 }
 
@@ -449,6 +451,18 @@ mod tests {
         download(&build_client(&g), &g, &format!("http://127.0.0.1:{port}/a.png"), &d.join("f.png")).unwrap();
         assert_eq!(fs::read(d.join("f.png")).unwrap(), b"\x89PNG\r\n\x1a\nDATA");
         assert_eq!(files(&d), vec!["f.png"]);
+    }
+
+    #[test]
+    fn mp4_mov_without_ftyp_head_box_is_media() {
+        // ftyp で始まらない古い QuickTime 等（wide/moov/mdat/free/skip/pnot 先頭）も保存できる
+        for bx in [b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot"] {
+            let mut head = b"\x00\x00\x00\x18".to_vec();
+            head.extend_from_slice(bx);
+            head.extend_from_slice(b"DATA");
+            assert!(looks_like_media(&head), "{bx:?}");
+        }
+        assert!(!looks_like_media(b"<html><script>alert(1)</script>"));
     }
 
     #[test]

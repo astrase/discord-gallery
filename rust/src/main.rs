@@ -163,6 +163,19 @@ fn real_main() -> i32 {
         eprintln!(".env に DISCORD_TOKEN と GUILD_IDS か CHANNEL_IDS を設定してください");
         return 1;
     }
+    // プロキシ経由だとプロキシ側で名前解決され公開アドレス検査を素通りできるため使わない。
+    // プロキシ必須のネットワークではメディア取得が失敗し続けるので、先に知らせる
+    let proxy_set = std::env::vars().any(|(k, v)| {
+        matches!(k.to_lowercase().as_str(), "http_proxy" | "https_proxy" | "all_proxy") && !v.is_empty()
+    }) || env.iter().any(|(k, v)| {
+        matches!(k.to_lowercase().as_str(), "http_proxy" | "https_proxy" | "all_proxy") && !v.is_empty()
+    });
+    if proxy_set {
+        eprintln!(
+            "警告: プロキシ環境変数が設定されていますが、ダウンロードはSSRF対策のため\
+             プロキシを使いません。プロキシ必須のネットワークではメディアを取得できません"
+        );
+    }
     let cfg = Config { root, guild_ids, channel_ids, tz_offset };
     let guard = net::Guard::default();
     let fetch = HttpFetch { client: net::build_client(&guard), guard };

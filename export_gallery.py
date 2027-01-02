@@ -19,6 +19,7 @@ MEDIA_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".webm", ".mov"}
 MAX_BYTES = 200 * 1024 * 1024      # 1ファイルの上限
 MAX_JSON_BYTES = 5 * 1024 * 1024   # 外部APIのJSON応答の上限
 DOWNLOAD_DEADLINE = 600            # 1ファイルのダウンロード全体の上限（秒）。少しずつ流す相手で止まらないように
+MAX_TRANSIENT_FAILURES = 5         # 一時的な失敗がこの回数に達したら恒久扱い（消えたドメインで読み取り位置が永久に止まらないように）
 JSON_DEADLINE = 60                 # 外部APIのJSON取得全体の上限（秒）
 MISSKEY_HOSTS = {"misskey.io"}     # enrich で問い合わせてよい Misskey インスタンス（.env の MISSKEY_HOSTS で追加）
 TZ_OFFSET_HOURS = 9                # 日付表示のUTCからのずれ（.env の TZ_OFFSET_HOURS で変更）
@@ -118,6 +119,10 @@ def _connect_pinned(host, port, timeout, source_address=None):
     内部アドレスへ差し替える攻撃（DNSリバインディング）が通ってしまうため、
     接続直前に解決・検査し、その sockaddr へ直接つなぐ。
     """
+    # http.client の既定 timeout は socket._GLOBAL_DEFAULT_TIMEOUT（数値でない目印）なので、
+    # そのまま settimeout に渡すと例外になる。数値/None 以外は既定（ブロッキング）として扱う
+    if timeout is not None and not isinstance(timeout, (int, float)):
+        timeout = None
     last_err = None
     for family, socktype, proto, _, sockaddr in _resolve_public(host, port):
         sock = socket.socket(family, socktype, proto)
@@ -126,6 +131,10 @@ def _connect_pinned(host, port, timeout, source_address=None):
             if source_address:
                 sock.bind(source_address)
             sock.connect(sockaddr)
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
             return sock
         except OSError as e:
             last_err = e
@@ -196,7 +205,8 @@ def _looks_like_media(head):
     return (head.startswith(b"\x89PNG\r\n\x1a\n") or head.startswith(b"\xff\xd8\xff")
             or head.startswith((b"GIF87a", b"GIF89a"))
             or (head[:4] == b"RIFF" and head[8:12] == b"WEBP")
-            or head[4:8] == b"ftyp"                       # mp4 / mov
+            # mp4 / mov（ftyp で始まらない古い QuickTime 等も、先頭ボックスの種類で許す）
+            or head[4:8] in (b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot")
             or head.startswith(b"\x1a\x45\xdf\xa3"))      # webm (EBML)
 
 
@@ -302,13 +312,22 @@ def _write_json_atomic(path, data, **kw):
     tmp.replace(path)
 
 
-async def process_message(msg, channel, items, seen, stats, dl=None):
+def _failure_count(state, key):
+    try:
+        return int(state.get("__fail__:" + key, 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+async def process_message(msg, channel, items, seen, stats, dl=None, state=None):
     """1件のメッセージのメディアを保存する。
 
     再試行する価値のある失敗（タイムアウト・5xx・切断など）があれば True を返す。
     404・サイズ超過・内部アドレス宛のような恒久的な失敗はスキップするだけで False のまま。
     """
     dl = dl or _download_async
+    if state is None:
+        state = {}
     need_retry = False
     cdir = channel_dir(channel)
     content = msg.content or ""
@@ -341,16 +360,30 @@ async def process_message(msg, channel, items, seen, stats, dl=None):
             print(f"  skip {label}: {e}（次回再試行します）", flush=True)
             need_retry = True
             continue
+        if _failure_count(state, key) >= MAX_TRANSIENT_FAILURES:
+            # 過去に上限まで失敗したものは試さずに飛ばす（state を手で戻しても再び止まらない。
+            # 再挑戦したい場合は state.json の __fail__: エントリを消す）
+            print(f"  skip {label}: {MAX_TRANSIENT_FAILURES}回失敗したため諦めます", flush=True)
+            continue
         try:
             if not dest.exists():
                 await dl(url, dest)
         except PermanentDownloadError as e:
+            state.pop("__fail__:" + key, None)
             print(f"  skip {label}: {e}", flush=True)
             continue
         except Exception as e:
-            print(f"  skip {label}: {e}（次回再試行します）", flush=True)
-            need_retry = True
+            # DNS失敗・証明書エラー等は一時的な失敗として数える（回線断でも同じエラーになるため
+            # 即・恒久にはしない）。上限に達したら恒久扱いにして読み取り位置を進める
+            count = _failure_count(state, key) + 1
+            state["__fail__:" + key] = str(count)
+            if count >= MAX_TRANSIENT_FAILURES:
+                print(f"  skip {label}: {e}（{count}回失敗したため諦めます）", flush=True)
+            else:
+                print(f"  skip {label}: {e}（次回再試行します {count}/{MAX_TRANSIENT_FAILURES}）", flush=True)
+                need_retry = True
             continue
+        state.pop("__fail__:" + key, None)
         items.append({
             "message_id": str(msg.id), "filename": filename,
             "file": f"media/{cdir}/{name}", "channel": channel.name,
@@ -378,7 +411,7 @@ async def scan_channel(channel, state, items, seen, stats, dl=None):
         stats["embed_seen"] += len(msg.embeds)
         if stats["scanned"] % 500 == 0:
             print(f"  {stats['scanned']} messages, {stats['added']} added", flush=True)
-        if await process_message(msg, channel, items, seen, stats, dl):
+        if await process_message(msg, channel, items, seen, stats, dl, state):
             frozen = True
         if not frozen:
             last_id = str(msg.id)
@@ -410,6 +443,14 @@ def _migrate_legacy(items):
         i["file"] = new_rel
 
 
+def _proxy_env_set(env=None):
+    """プロキシ環境変数が設定されているか（ダウンロードでは使わないので警告用）。"""
+    names = {"http_proxy", "https_proxy", "all_proxy"}
+    if any(k.lower() in names and v for k, v in os.environ.items()):
+        return True
+    return bool(env) and any(k.lower() in names and v for k, v in env.items())
+
+
 async def main():
     global MISSKEY_HOSTS, TZ_OFFSET_HOURS
     env = load_env()
@@ -426,6 +467,11 @@ async def main():
     except ValueError:
         raise SystemExit(".env の TZ_OFFSET_HOURS は -14〜14 の数字で書いてください（例: 9）")
     force_enrich = (env.get("REENRICH") or "").lower() in ("1", "true", "yes")
+    if _proxy_env_set(env):
+        # プロキシ経由だとプロキシ側で名前解決され公開アドレス検査を素通りできるため使わない。
+        # プロキシ必須のネットワークではメディア取得が失敗し続けるので、先に知らせる
+        print("警告: プロキシ環境変数が設定されていますが、ダウンロードはSSRF対策のため"
+              "プロキシを使いません。プロキシ必須のネットワークではメディアを取得できません", flush=True)
 
     MEDIA.mkdir(parents=True, exist_ok=True)
     index_path = OUT / "index.json"
