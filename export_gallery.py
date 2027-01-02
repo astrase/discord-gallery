@@ -319,6 +319,36 @@ def _failure_count(state, key):
         return 0
 
 
+def _clean_url(url):
+    """直リンク・埋め込みURLの候補キー用に、クエリと文末の句読点を取り除く。"""
+    return url.split("?")[0].rstrip(").,")
+
+
+def _seen_from_items(items):
+    """既存 index から「取得済み」キーを復元する。
+
+    候補キーは添付が message_id:filename、直リンク・埋め込みが
+    message_id:URL で、index の filename だけでは後者を復元できない
+    （frozen で読み直したときに既存ファイル判定で重複 item が増えていた）。
+    そのため、本文URLから直リンクキーを、保存ファイル名（キーの digest から
+    決まるので埋め込みでも一致する）から file:<name> キーも入れる。
+    """
+    seen = set()
+    for i in items:
+        if not isinstance(i, dict):
+            continue
+        mid = i.get("message_id")
+        seen.add(f"{mid}:{i.get('filename')}")
+        for url in i.get("source_urls") or []:
+            clean = _clean_url(url)
+            if pathlib.Path(clean).suffix.lower() in MEDIA_EXTS:
+                seen.add(f"{mid}:{clean}")
+        name = pathlib.PurePosixPath(str(i.get("file") or "")).name
+        if name:
+            seen.add("file:" + name)
+    return seen
+
+
 async def process_message(msg, channel, items, seen, stats, dl=None, state=None):
     """1件のメッセージのメディアを保存する。
 
@@ -344,15 +374,16 @@ async def process_message(msg, channel, items, seen, stats, dl=None, state=None)
         if emb.video and emb.video.url: urls.append(emb.video.url)
         if emb.thumbnail and emb.thumbnail.url: urls.append(emb.thumbnail.url)
     for url in urls:
-        clean = url.split("?")[0].rstrip(").,")
+        clean = _clean_url(url)
         ext = pathlib.Path(clean).suffix.lower()
         if ext in MEDIA_EXTS:
             candidates.append((f"{msg.id}:{clean}", pathlib.Path(clean).name, url, clean[:80], ext))
     for key, filename, url, label, ext in candidates:
-        if key in seen:
-            continue
         digest = hashlib.sha1(key.encode()).hexdigest()[:12]
         name = f"{digest}{ext}"
+        # file:<name> は、index から候補キーを復元できない埋め込み等の照合用
+        if key in seen or "file:" + name in seen:
+            continue
         dest = MEDIA / cdir / name
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -360,9 +391,10 @@ async def process_message(msg, channel, items, seen, stats, dl=None, state=None)
             print(f"  skip {label}: {e}（次回再試行します）", flush=True)
             need_retry = True
             continue
-        if _failure_count(state, key) >= MAX_TRANSIENT_FAILURES:
+        if _failure_count(state, key) >= MAX_TRANSIENT_FAILURES and not dest.exists():
             # 過去に上限まで失敗したものは試さずに飛ばす（state を手で戻しても再び止まらない。
-            # 再挑戦したい場合は state.json の __fail__: エントリを消す）
+            # 再挑戦したい場合は state.json の __fail__: エントリを消す）。
+            # ただしファイルが存在すれば下で item を復旧する（手動で置いた場合など）
             print(f"  skip {label}: {MAX_TRANSIENT_FAILURES}回失敗したため諦めます", flush=True)
             continue
         try:
@@ -391,6 +423,7 @@ async def process_message(msg, channel, items, seen, stats, dl=None, state=None)
             "content": content[:2000], "source_urls": source_urls,
         })
         seen.add(key)
+        seen.add("file:" + name)
         stats["added"] += 1
     return need_retry
 
@@ -480,7 +513,8 @@ async def main():
     state = _load_json(state_path, {})
     if not isinstance(items, list) or not isinstance(state, dict):
         raise SystemExit("gallery/index.json か state.json の形式が壊れています。退避または削除してから再実行してください")
-    seen = {i["message_id"] + ":" + i["filename"] for i in items}
+    # 直リンク・埋め込みの候補キーも含めて復元する（filename だけだと重複する）
+    seen = _seen_from_items(items)
 
     intents = discord.Intents.default()
     intents.message_content = True  # 要: Developer PortalでMessage Content IntentをON

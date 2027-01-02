@@ -11,7 +11,7 @@ mod scan;
 
 use discord::{discover_channels, Api, ApiError, Discord};
 use model::{load_env, load_json, write_atomic, Item};
-use scan::{Fetch, HttpFetch, Scanner, Stats};
+use scan::{seen_from_items, Fetch, HttpFetch, Scanner, Stats};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -52,7 +52,7 @@ fn save_progress(
 }
 
 /// 本体。終了コード（0=成功、1=失敗あり）を返す。
-pub fn run(cfg: &Config, api: &dyn Api, fetch: &dyn Fetch) -> i32 {
+pub fn run(cfg: &Config, api: &dyn Api, fetch: &(dyn Fetch + Sync)) -> i32 {
     let out = cfg.root.join("gallery");
     let media_root = out.join("media");
     if let Err(e) = fs::create_dir_all(&media_root) {
@@ -75,8 +75,8 @@ pub fn run(cfg: &Config, api: &dyn Api, fetch: &dyn Fetch) -> i32 {
             return 1;
         }
     };
-    let mut seen: HashSet<String> =
-        items.iter().map(|i| format!("{}:{}", i.message_id, i.filename)).collect();
+    // 直リンク・埋め込みの候補キーも含めて復元する（filename だけだと重複する）
+    let mut seen: HashSet<String> = seen_from_items(&items);
 
     let (channels, discovery_failed) = discover_channels(api, &cfg.guild_ids, &cfg.channel_ids);
     let mut failed = discovery_failed;
@@ -274,11 +274,11 @@ mod tests {
     fn transient_failure_recovers_on_the_next_run_without_exit_error() {
         let api = guild_api();
         let fetch = FakeFetch::default();
-        fetch.transient.borrow_mut().push("/101/".into());
+        fetch.transient.lock().unwrap().push("/101/".into());
         let d = tmpdir("run-retry");
         assert_eq!(run(&config(&d), &api, &fetch), 0); // 一時的な失敗はエラー終了にしない
         assert_eq!(read_items(&d).len(), 14);
-        fetch.transient.borrow_mut().clear();
+        fetch.transient.lock().unwrap().clear();
         assert_eq!(run(&config(&d), &api, &fetch), 0);
         assert_eq!(read_items(&d).len(), 15);
     }
@@ -315,10 +315,10 @@ mod tests {
         let fetch = FakeFetch::default();
         let d = tmpdir("run-incr");
         assert_eq!(run(&config(&d), &api, &fetch), 0);
-        let first_calls = fetch.calls.borrow().len();
+        let first_calls = fetch.calls.lock().unwrap().len();
         api.messages.get_mut("10").unwrap().push(msg(103, "p103.png", "new"));
         assert_eq!(run(&config(&d), &api, &fetch), 0);
-        assert_eq!(fetch.calls.borrow().len(), first_calls + 1);
+        assert_eq!(fetch.calls.lock().unwrap().len(), first_calls + 1);
         assert_eq!(read_items(&d).len(), 16);
     }
 

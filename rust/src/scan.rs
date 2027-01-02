@@ -7,6 +7,8 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 /// ダウンロードの抽象化（テストで差し替える）
 pub trait Fetch {
@@ -36,15 +38,100 @@ pub struct Stats {
 /// 一時的な失敗がこの回数に達したら恒久扱い（消えたドメインで読み取り位置が永久に止まらないように）
 pub const MAX_TRANSIENT_FAILURES: u32 = 5;
 
+/// メディアダウンロードの同時実行数の上限。Discord API の呼び出しは順次実行のまま、
+/// メディア取得だけを並列化する（遅い直リンク1件で全体が止まらないように）。
+/// CDN への負荷とレート制限を考えて控えめな値にする。
+pub const MAX_PARALLEL_DOWNLOADS: usize = 6;
+
 fn failure_count(state: &HashMap<String, String>, key: &str) -> u32 {
     state.get(&format!("__fail__:{key}")).and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 
+/// 直リンク・埋め込みURLの候補キー用に、クエリと文末の句読点を取り除く
+fn clean_url(url: &str) -> String {
+    url.split('?').next().unwrap_or("").trim_end_matches([')', '.', ',']).to_string()
+}
+
+/// 既存 index から「取得済み」キーを復元する。
+///
+/// 候補キーは添付が `message_id:filename`、直リンク・埋め込みが
+/// `message_id:URL` で、index の filename だけでは後者を復元できない
+/// （frozen で読み直したときに Existing 判定で重複 item が増えていた）。
+/// そのため、本文URLから直リンクキーを、保存ファイル名（キーの digest から
+/// 決まるので埋め込みでも一致する）から `file:<name>` キーも入れる。
+pub fn seen_from_items(items: &[Item]) -> HashSet<String> {
+    let mut seen = HashSet::new();
+    for i in items {
+        seen.insert(format!("{}:{}", i.message_id, i.filename));
+        for url in &i.source_urls {
+            let clean = clean_url(url);
+            if MEDIA_EXTS.contains(&ext_of(&clean).as_str()) {
+                seen.insert(format!("{}:{clean}", i.message_id));
+            }
+        }
+        if let Some(name) = std::path::Path::new(&i.file).file_name() {
+            seen.insert(format!("file:{}", name.to_string_lossy()));
+        }
+    }
+    seen
+}
+
 pub struct Scanner<'a> {
     pub api: &'a dyn Api,
-    pub fetch: &'a dyn Fetch,
+    pub fetch: &'a (dyn Fetch + Sync),
     pub media_root: PathBuf,
+    /// ダウンロードの同時実行数（1 で従来どおり順次実行）
+    pub parallelism: usize,
     url_re: Regex,
+}
+
+/// 1バッチ分の取得計画。ダウンロードは並列に実行し、結果の適用（items / seen /
+/// 失敗回数 / 読み取り位置）は元の順序どおり順次行う。
+struct Plan {
+    msg_idx: usize,
+    key: String,
+    /// 保存ファイル名（digest から決まる）。seen の `file:<name>` キー用
+    name: String,
+    label: String,
+    action: PlanAction,
+}
+
+enum PlanAction {
+    Download { url: String, dest: PathBuf, item: Item },
+    /// ファイルが既にあるのでダウンロード不要
+    Existing { item: Item },
+    /// 保存先フォルダを作れなかった等、次回再試行する失敗
+    SkipRetry(String),
+    /// 過去に上限まで失敗したので試さずに飛ばす
+    SkipGivenUp,
+}
+
+/// ダウンロードジョブを最大 `parallelism` 並列で実行し、ジョブと同じ順序で結果を返す。
+fn run_downloads(
+    fetch: &(dyn Fetch + Sync),
+    jobs: &[(String, PathBuf)],
+    parallelism: usize,
+) -> Vec<Result<(), DlError>> {
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+    let workers = parallelism.max(1).min(jobs.len());
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<Result<(), DlError>>>> =
+        Mutex::new((0..jobs.len()).map(|_| None).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= jobs.len() {
+                    break;
+                }
+                let r = fetch.fetch(&jobs[i].0, &jobs[i].1);
+                results.lock().unwrap()[i] = Some(r);
+            });
+        }
+    });
+    results.into_inner().unwrap().into_iter().map(|r| r.expect("全ジョブの結果が揃う")).collect()
 }
 
 fn msg_id_num(m: &Value) -> u64 {
@@ -52,30 +139,23 @@ fn msg_id_num(m: &Value) -> u64 {
 }
 
 impl<'a> Scanner<'a> {
-    pub fn new(api: &'a dyn Api, fetch: &'a dyn Fetch, media_root: PathBuf) -> Self {
-        Scanner { api, fetch, media_root, url_re: Regex::new(r"https?://[^\s<>]+").unwrap() }
+    pub fn new(api: &'a dyn Api, fetch: &'a (dyn Fetch + Sync), media_root: PathBuf) -> Self {
+        Scanner {
+            api,
+            fetch,
+            media_root,
+            parallelism: MAX_PARALLEL_DOWNLOADS,
+            url_re: Regex::new(r"https?://[^\s<>]+").unwrap(),
+        }
     }
 
-    /// 1件のメッセージのメディアを保存する。
-    /// やり直す価値のある失敗（タイムアウト・5xx・切断）があれば true を返す。
-    /// 404・サイズ超過・内部アドレス宛のような恒久的な失敗はスキップするだけ。
-    fn process_message(
-        &self,
-        msg: &Value,
-        cname: &str,
-        items: &mut Vec<Item>,
-        seen: &mut HashSet<String>,
-        stats: &mut Stats,
-        state: &mut HashMap<String, String>,
-    ) -> bool {
+    /// メッセージから保存候補を集める。(source_urls, [(key, filename, url, label, ext)])
+    fn candidates(&self, msg: &Value) -> (Vec<String>, Vec<(String, String, String, String, String)>) {
         let mid = msg["id"].as_str().unwrap_or("");
         let content = msg["content"].as_str().unwrap_or("");
-        let author = msg["author"]["username"].as_str().unwrap_or("");
-        let created = msg["timestamp"].as_str().unwrap_or("");
         let source_urls: Vec<String> =
             self.url_re.find_iter(content).map(|m| m.as_str().to_string()).collect();
 
-        // (key, filename, download_url, label, ext)
         let mut cands: Vec<(String, String, String, String, String)> = Vec::new();
         for att in msg["attachments"].as_array().into_iter().flatten() {
             let filename = att["filename"].as_str().unwrap_or("");
@@ -100,7 +180,7 @@ impl<'a> Scanner<'a> {
             }
         }
         for url in urls {
-            let clean = url.split('?').next().unwrap_or("").trim_end_matches([')', '.', ',']).to_string();
+            let clean = clean_url(&url);
             let ext = ext_of(&clean);
             if MEDIA_EXTS.contains(&ext.as_str()) {
                 let filename = std::path::Path::new(&clean)
@@ -112,31 +192,101 @@ impl<'a> Scanner<'a> {
                 cands.push((format!("{mid}:{clean}"), filename, url.clone(), label, ext));
             }
         }
+        (source_urls, cands)
+    }
 
+    /// 1バッチ（最大100メッセージ）のメディアを保存する。
+    /// ダウンロードだけを並列化し、結果の適用は元の順序どおり行うので、
+    /// items の並び・失敗回数・読み取り位置（frozen）の意味は順次実行時と同じ。
+    /// 戻り値はメッセージごとの「やり直す価値のある失敗があったか」。
+    fn process_batch(
+        &self,
+        batch: &[Value],
+        cname: &str,
+        items: &mut Vec<Item>,
+        seen: &mut HashSet<String>,
+        stats: &mut Stats,
+        state: &mut HashMap<String, String>,
+    ) -> Vec<bool> {
         let cdir = safe_name(cname);
-        let mut need_retry = false;
-        for (key, filename, url, label, ext) in cands {
-            if seen.contains(&key) {
-                continue;
-            }
-            let name = format!("{}.{ext}", digest12(&key));
-            let dest = self.media_root.join(&cdir).join(&name);
-            if let Some(parent) = dest.parent() {
-                if let Err(e) = fs::create_dir_all(parent) {
-                    eprintln!("  skip {label}: {e}（次回再試行します）");
-                    need_retry = true;
+        // 1. 計画を立てる（重複・諦め済み・既存ファイルはここで判定する）
+        let mut plans: Vec<Plan> = Vec::new();
+        let mut pending: HashSet<String> = HashSet::new();
+        for (msg_idx, msg) in batch.iter().enumerate() {
+            let mid = msg["id"].as_str().unwrap_or("");
+            let content = msg["content"].as_str().unwrap_or("");
+            let author = msg["author"]["username"].as_str().unwrap_or("");
+            let created = msg["timestamp"].as_str().unwrap_or("");
+            let (source_urls, cands) = self.candidates(msg);
+            for (key, filename, url, label, ext) in cands {
+                let name = format!("{}.{ext}", digest12(&key));
+                // 取得済み、または同じバッチ内で既に計画済み（重複した添付・埋め込み）は飛ばす。
+                // 同じキーを1バッチで2回試すと失敗回数が二重に数えられてしまうため。
+                // file:<name> は、index から候補キーを復元できない埋め込み等の照合用
+                if seen.contains(&key) || seen.contains(&format!("file:{name}")) || !pending.insert(key.clone()) {
                     continue;
                 }
+                let dest = self.media_root.join(&cdir).join(&name);
+                let item = Item {
+                    message_id: mid.into(),
+                    filename,
+                    file: format!("media/{cdir}/{name}"),
+                    channel: cname.into(),
+                    author: author.into(),
+                    created_at: created.into(),
+                    content: content.chars().take(2000).collect(),
+                    source_urls: source_urls.clone(),
+                    ..Default::default()
+                };
+                let action = if let Some(parent) = dest.parent() {
+                    match fs::create_dir_all(parent) {
+                        Err(e) => PlanAction::SkipRetry(e.to_string()),
+                        // 諦め済みでもファイルが存在すれば item を復旧する
+                        // （手動でファイルを置いた場合など）
+                        Ok(()) if dest.exists() => PlanAction::Existing { item },
+                        Ok(()) if failure_count(state, &key) >= MAX_TRANSIENT_FAILURES => {
+                            // 過去に上限まで失敗したものは試さずに飛ばす（state を手で戻しても
+                            // 再び止まらない。再挑戦したい場合は state.json の __fail__: を消す）
+                            PlanAction::SkipGivenUp
+                        }
+                        Ok(()) => PlanAction::Download { url, dest, item },
+                    }
+                } else if dest.exists() {
+                    PlanAction::Existing { item }
+                } else {
+                    PlanAction::Download { url, dest, item }
+                };
+                plans.push(Plan { msg_idx, key, name, label, action });
             }
-            if failure_count(state, &key) >= MAX_TRANSIENT_FAILURES {
-                // 過去に上限まで失敗したものは試さずに飛ばす（state を手で戻しても再び止まらない。
-                // 再挑戦したい場合は state.json の __fail__: エントリを消す）
-                eprintln!("  skip {label}: {MAX_TRANSIENT_FAILURES}回失敗したため諦めます");
-                continue;
-            }
-            if !dest.exists() {
-                match self.fetch.fetch(&url, &dest) {
-                    Ok(()) => {}
+        }
+
+        // 2. ダウンロードだけを並列実行する
+        let jobs: Vec<(String, PathBuf)> = plans
+            .iter()
+            .filter_map(|p| match &p.action {
+                PlanAction::Download { url, dest, .. } => Some((url.clone(), dest.clone())),
+                _ => None,
+            })
+            .collect();
+        let mut results = run_downloads(self.fetch, &jobs, self.parallelism).into_iter();
+
+        // 3. 結果を元の順序で適用する
+        let mut need_retry = vec![false; batch.len()];
+        for plan in plans {
+            let Plan { msg_idx, key, name, label, action } = plan;
+            let item = match action {
+                PlanAction::SkipRetry(e) => {
+                    eprintln!("  skip {label}: {e}（次回再試行します）");
+                    need_retry[msg_idx] = true;
+                    continue;
+                }
+                PlanAction::SkipGivenUp => {
+                    eprintln!("  skip {label}: {MAX_TRANSIENT_FAILURES}回失敗したため諦めます");
+                    continue;
+                }
+                PlanAction::Existing { item } => item,
+                PlanAction::Download { item, .. } => match results.next().expect("ジョブ数と一致する") {
+                    Ok(()) => item,
                     Err(DlError::Permanent(e)) => {
                         state.remove(&format!("__fail__:{key}"));
                         eprintln!("  skip {label}: {e}");
@@ -151,25 +301,16 @@ impl<'a> Scanner<'a> {
                             eprintln!("  skip {label}: {e}（{count}回失敗したため諦めます）");
                         } else {
                             eprintln!("  skip {label}: {e}（次回再試行します {count}/{MAX_TRANSIENT_FAILURES}）");
-                            need_retry = true;
+                            need_retry[msg_idx] = true;
                         }
                         continue;
                     }
-                }
-            }
+                },
+            };
             state.remove(&format!("__fail__:{key}"));
-            items.push(Item {
-                message_id: mid.into(),
-                filename,
-                file: format!("media/{cdir}/{name}"),
-                channel: cname.into(),
-                author: author.into(),
-                created_at: created.into(),
-                content: content.chars().take(2000).collect(),
-                source_urls: source_urls.clone(),
-                ..Default::default()
-            });
+            items.push(item);
             seen.insert(key);
+            seen.insert(format!("file:{name}"));
             stats.added += 1;
         }
         need_retry
@@ -227,7 +368,11 @@ impl<'a> Scanner<'a> {
                 if has_content {
                     stats.with_content += 1;
                 }
-                if self.process_message(msg, &chan.name, items, seen, stats, state) {
+            }
+            // ダウンロードはバッチ内で並列化し、読み取り位置の判定は元の順序で行う
+            let retries = self.process_batch(&batch, &chan.name, items, seen, stats, state);
+            for (msg, retry) in batch.iter().zip(retries) {
+                if retry {
                     frozen = true;
                 }
                 if !frozen {
@@ -327,18 +472,18 @@ pub mod testutil {
 
     #[derive(Default)]
     pub struct FakeFetch {
-        pub transient: RefCell<Vec<String>>, // この文字列を含むURLは一時的に失敗する
-        pub permanent: RefCell<Vec<String>>, // この文字列を含むURLは恒久的に失敗する
-        pub calls: RefCell<Vec<String>>,
+        pub transient: Mutex<Vec<String>>, // この文字列を含むURLは一時的に失敗する
+        pub permanent: Mutex<Vec<String>>, // この文字列を含むURLは恒久的に失敗する
+        pub calls: Mutex<Vec<String>>,
     }
 
     impl Fetch for FakeFetch {
         fn fetch(&self, url: &str, dest: &Path) -> Result<(), DlError> {
-            self.calls.borrow_mut().push(url.to_string());
-            if self.transient.borrow().iter().any(|p| url.contains(p.as_str())) {
+            self.calls.lock().unwrap().push(url.to_string());
+            if self.transient.lock().unwrap().iter().any(|p| url.contains(p.as_str())) {
                 return Err(DlError::Transient("timed out".into()));
             }
-            if self.permanent.borrow().iter().any(|p| url.contains(p.as_str())) {
+            if self.permanent.lock().unwrap().iter().any(|p| url.contains(p.as_str())) {
                 return Err(DlError::Permanent("HTTP 404".into()));
             }
             fs::write(dest, b"ok").map_err(|e| DlError::Transient(e.to_string()))
@@ -400,7 +545,7 @@ mod tests {
         run(&api, &fetch, &d, &mut state, &mut items, &mut seen).unwrap();
         api.messages.get_mut("10").unwrap().push(msg(4, "p4.png", ""));
         run(&api, &fetch, &d, &mut state, &mut items, &mut seen).unwrap();
-        assert_eq!(fetch.calls.borrow().len(), 4); // 1〜3は再取得しない
+        assert_eq!(fetch.calls.lock().unwrap().len(), 4); // 1〜3は再取得しない
         assert_eq!(items.len(), 4);
         assert_eq!(state["10"], "4");
     }
@@ -410,7 +555,7 @@ mod tests {
         let mut api = FakeApi::default();
         api.messages.insert("10".into(), (1..=3).map(|i| msg(i, &format!("p{i}.png"), "")).collect());
         let fetch = FakeFetch::default();
-        fetch.transient.borrow_mut().push("/2/".into());
+        fetch.transient.lock().unwrap().push("/2/".into());
         let d = tmpdir("retry");
         let (mut state, mut items, mut seen) = (HashMap::new(), Vec::new(), HashSet::new());
         assert!(run(&api, &fetch, &d, &mut state, &mut items, &mut seen).unwrap());
@@ -418,7 +563,7 @@ mod tests {
         let mut ids: Vec<_> = items.iter().map(|i| i.message_id.clone()).collect();
         ids.sort();
         assert_eq!(ids, vec!["1", "3"]);
-        fetch.transient.borrow_mut().clear();
+        fetch.transient.lock().unwrap().clear();
         assert!(!run(&api, &fetch, &d, &mut state, &mut items, &mut seen).unwrap());
         assert_eq!(state["10"], "3");
         let mut ids: Vec<_> = items.iter().map(|i| i.message_id.clone()).collect();
@@ -432,7 +577,7 @@ mod tests {
         let mut api = FakeApi::default();
         api.messages.insert("10".into(), (1..=3).map(|i| msg(i, &format!("p{i}.png"), "")).collect());
         let fetch = FakeFetch::default();
-        fetch.transient.borrow_mut().push("/1/".into());
+        fetch.transient.lock().unwrap().push("/1/".into());
         let d = tmpdir("dead");
         let (mut state, mut items, mut seen) = (HashMap::new(), Vec::new(), HashSet::new());
         for _ in 0..MAX_TRANSIENT_FAILURES - 1 {
@@ -448,9 +593,9 @@ mod tests {
         // state を手で戻しても、失敗回数が残っているので再び止まらない（試行もしない）
         let mut rewound: HashMap<String, String> =
             state.iter().filter(|(k, _)| k.starts_with("__fail__:")).map(|(k, v)| (k.clone(), v.clone())).collect();
-        let before = fetch.calls.borrow().len();
+        let before = fetch.calls.lock().unwrap().len();
         assert!(!run(&api, &fetch, &d, &mut rewound, &mut items, &mut seen).unwrap());
-        assert_eq!(fetch.calls.borrow().len(), before);
+        assert_eq!(fetch.calls.lock().unwrap().len(), before);
     }
 
     #[test]
@@ -458,7 +603,7 @@ mod tests {
         let mut api = FakeApi::default();
         api.messages.insert("10".into(), (1..=2).map(|i| msg(i, &format!("p{i}.png"), "")).collect());
         let fetch = FakeFetch::default();
-        fetch.permanent.borrow_mut().push("/1/".into());
+        fetch.permanent.lock().unwrap().push("/1/".into());
         let d = tmpdir("perm");
         let (mut state, mut items, mut seen) = (HashMap::new(), Vec::new(), HashSet::new());
         assert!(!run(&api, &fetch, &d, &mut state, &mut items, &mut seen).unwrap());
@@ -502,7 +647,7 @@ mod tests {
         run(&api, &fetch, &d, &mut state, &mut items, &mut seen).unwrap();
         let (mut state2, mut items2, mut seen2) = (HashMap::new(), Vec::new(), HashSet::new());
         run(&api, &fetch, &d, &mut state2, &mut items2, &mut seen2).unwrap(); // indexもstateも無い状態から再構築
-        assert_eq!(fetch.calls.borrow().len(), 1);
+        assert_eq!(fetch.calls.lock().unwrap().len(), 1);
         assert_eq!(items2.len(), 1);
     }
 
@@ -525,7 +670,7 @@ mod tests {
         let mut api = FakeApi::default();
         api.messages.insert("10".into(), vec![msg(1, "none.txt", &url)]);
         let fetch = FakeFetch::default();
-        fetch.permanent.borrow_mut().push("example.com".into()); // ラベルを表示するエラー経路を通す
+        fetch.permanent.lock().unwrap().push("example.com".into()); // ラベルを表示するエラー経路を通す
         let d = tmpdir("mb");
         let (mut state, mut items, mut seen) = (HashMap::new(), Vec::new(), HashSet::new());
         run(&api, &fetch, &d, &mut state, &mut items, &mut seen).unwrap();
@@ -547,6 +692,48 @@ mod tests {
     }
 
     #[test]
+    fn direct_link_and_embed_not_duplicated_on_reread_after_restart() {
+        // seen を index から復元し直して読み直しても（frozen 後の再実行・再起動）、
+        // 直リンク・埋め込みの item が重複しないこと
+        let mut m = msg(1, "note.txt", "see https://img.example/a.jpg?x=1).");
+        m["embeds"] = serde_json::json!([{"thumbnail": {"url": "https://img.example/t.png"}}]);
+        let mut api = FakeApi::default();
+        api.messages.insert("10".into(), vec![m]);
+        let fetch = FakeFetch::default();
+        let d = tmpdir("dup-reread");
+        let (mut state, mut items, mut seen) = (HashMap::new(), Vec::new(), HashSet::new());
+        run(&api, &fetch, &d, &mut state, &mut items, &mut seen).unwrap();
+        assert_eq!(items.len(), 2);
+        let calls = fetch.calls.lock().unwrap().len();
+        // 再起動相当: seen は index から復元、state は frozen で進んでいない想定
+        let mut seen2 = seen_from_items(&items);
+        let mut state2 = HashMap::new();
+        run(&api, &fetch, &d, &mut state2, &mut items, &mut seen2).unwrap();
+        assert_eq!(items.len(), 2); // 重複しない
+        assert_eq!(fetch.calls.lock().unwrap().len(), calls); // 再取得もしない
+    }
+
+    #[test]
+    fn given_up_item_recovers_when_file_exists() {
+        // 諦め済み（失敗上限）でもファイルが存在すれば item を復旧すること
+        let mut api = FakeApi::default();
+        api.messages.insert("10".into(), vec![msg(1, "a.png", "")]);
+        let fetch = FakeFetch::default();
+        let d = tmpdir("givenup-recover");
+        let dest = d.join("media").join("general").join(format!("{}.png", digest12("1:a.png")));
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, b"ok").unwrap();
+        let mut state: HashMap<String, String> =
+            HashMap::from([("__fail__:1:a.png".to_string(), MAX_TRANSIENT_FAILURES.to_string())]);
+        let (mut items, mut seen) = (Vec::new(), HashSet::new());
+        assert!(!run(&api, &fetch, &d, &mut state, &mut items, &mut seen).unwrap());
+        assert_eq!(items.len(), 1);
+        assert_eq!(fetch.calls.lock().unwrap().len(), 0); // ダウンロードはしない
+        assert!(!state.contains_key("__fail__:1:a.png")); // 失敗回数は消える
+        assert_eq!(state["10"], "1");
+    }
+
+    #[test]
     fn invalid_saved_cursor_is_not_put_into_the_query() {
         let mut api = FakeApi::default();
         api.messages.insert("10".into(), vec![msg(1, "a.png", "")]);
@@ -557,6 +744,112 @@ mod tests {
         run(&api, &fetch, &d, &mut state, &mut items, &mut seen).unwrap();
         assert!(api.requests.borrow()[0].ends_with("after=0"), "{:?}", api.requests.borrow()[0]);
         assert_eq!(state["10"], "1");
+    }
+
+    #[test]
+    fn downloads_run_in_parallel_capped_and_items_keep_original_order() {
+        use std::sync::atomic::AtomicUsize;
+        struct SlowFetch {
+            current: AtomicUsize,
+            max_seen: AtomicUsize,
+        }
+        impl Fetch for SlowFetch {
+            fn fetch(&self, _url: &str, dest: &std::path::Path) -> Result<(), DlError> {
+                let now = self.current.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_seen.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                self.current.fetch_sub(1, Ordering::SeqCst);
+                fs::write(dest, b"ok").map_err(|e| DlError::Transient(e.to_string()))
+            }
+        }
+        let mut api = FakeApi::default();
+        api.messages.insert("10".into(), (1..=18).map(|i| msg(i, &format!("p{i}.png"), "")).collect());
+        let fetch = SlowFetch { current: AtomicUsize::new(0), max_seen: AtomicUsize::new(0) };
+        let d = tmpdir("parallel");
+        let (mut state, mut items, mut seen) = (HashMap::new(), Vec::new(), HashSet::new());
+        let sc = Scanner::new(&api, &fetch, d.join("media"));
+        sc.scan_channel(&chan("10"), &mut state, &mut items, &mut seen, &mut Stats::default()).unwrap();
+        let max_seen = fetch.max_seen.load(Ordering::SeqCst);
+        assert!(max_seen > 1, "並列に実行されていない: max={max_seen}");
+        assert!(max_seen <= MAX_PARALLEL_DOWNLOADS, "上限を超えた: max={max_seen}");
+        // 完了順ではなく元のメッセージ順に items へ入る
+        let ids: Vec<_> = items.iter().map(|i| i.message_id.clone()).collect();
+        assert_eq!(ids, (1..=18).map(|i| i.to_string()).collect::<Vec<_>>());
+        assert_eq!(state["10"], "18");
+    }
+
+    #[test]
+    fn parallelism_one_is_sequential() {
+        use std::sync::atomic::AtomicUsize;
+        struct SlowFetch {
+            current: AtomicUsize,
+            max_seen: AtomicUsize,
+        }
+        impl Fetch for SlowFetch {
+            fn fetch(&self, _url: &str, dest: &std::path::Path) -> Result<(), DlError> {
+                let now = self.current.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_seen.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                self.current.fetch_sub(1, Ordering::SeqCst);
+                fs::write(dest, b"ok").map_err(|e| DlError::Transient(e.to_string()))
+            }
+        }
+        let mut api = FakeApi::default();
+        api.messages.insert("10".into(), (1..=5).map(|i| msg(i, &format!("p{i}.png"), "")).collect());
+        let fetch = SlowFetch { current: AtomicUsize::new(0), max_seen: AtomicUsize::new(0) };
+        let d = tmpdir("seq");
+        let (mut state, mut items, mut seen) = (HashMap::new(), Vec::new(), HashSet::new());
+        let mut sc = Scanner::new(&api, &fetch, d.join("media"));
+        sc.parallelism = 1;
+        sc.scan_channel(&chan("10"), &mut state, &mut items, &mut seen, &mut Stats::default()).unwrap();
+        assert_eq!(fetch.max_seen.load(Ordering::SeqCst), 1);
+        assert_eq!(items.len(), 5);
+    }
+
+    #[test]
+    fn parallel_failures_count_once_and_freeze_at_the_first_failure() {
+        // 並列実行でも失敗回数の数え方と読み取り位置の止まり方は順次実行と同じ
+        let mut api = FakeApi::default();
+        api.messages.insert("10".into(), (1..=6).map(|i| msg(i, &format!("p{i}.png"), "")).collect());
+        let fetch = FakeFetch::default();
+        fetch.transient.lock().unwrap().extend(["/2/".to_string(), "/5/".to_string()]);
+        fetch.permanent.lock().unwrap().push("/4/".into());
+        let d = tmpdir("parfail");
+        let (mut state, mut items, mut seen) = (HashMap::new(), Vec::new(), HashSet::new());
+        assert!(run(&api, &fetch, &d, &mut state, &mut items, &mut seen).unwrap());
+        assert_eq!(state["10"], "1"); // 最初に失敗した2の手前まで
+        let ids: Vec<_> = items.iter().map(|i| i.message_id.clone()).collect();
+        assert_eq!(ids, vec!["1", "3", "6"]); // 元の順序のまま、失敗分だけ抜ける
+        assert_eq!(state["__fail__:2:p2.png"], "1");
+        assert_eq!(state["__fail__:5:p5.png"], "1");
+        assert!(!state.contains_key("__fail__:4:p4.png")); // 恒久失敗は数えない
+        // 次回は失敗分だけ再試行して最後まで進む
+        fetch.transient.lock().unwrap().clear();
+        assert!(!run(&api, &fetch, &d, &mut state, &mut items, &mut seen).unwrap());
+        assert_eq!(state["10"], "6");
+        let mut ids: Vec<_> = items.iter().map(|i| i.message_id.clone()).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["1", "2", "3", "5", "6"]);
+        assert!(!state.keys().any(|k| k.starts_with("__fail__:")));
+    }
+
+    #[test]
+    fn duplicate_candidate_in_one_batch_is_attempted_once() {
+        // 同じ添付が重複していても、1バッチで2回試して失敗回数を二重に数えない
+        let mut m = msg(1, "a.png", "");
+        m["attachments"] = serde_json::json!([
+            {"filename": "a.png", "url": "https://cdn.example/1/a.png"},
+            {"filename": "a.png", "url": "https://cdn.example/1/a.png"}
+        ]);
+        let mut api = FakeApi::default();
+        api.messages.insert("10".into(), vec![m]);
+        let fetch = FakeFetch::default();
+        fetch.transient.lock().unwrap().push("/1/".into());
+        let d = tmpdir("dup");
+        let (mut state, mut items, mut seen) = (HashMap::new(), Vec::new(), HashSet::new());
+        assert!(run(&api, &fetch, &d, &mut state, &mut items, &mut seen).unwrap());
+        assert_eq!(fetch.calls.lock().unwrap().len(), 1);
+        assert_eq!(state["__fail__:1:a.png"], "1");
     }
 
     #[test]

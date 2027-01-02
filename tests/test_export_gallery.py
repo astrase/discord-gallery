@@ -402,6 +402,51 @@ class ScanRetryTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(len(items2), 1)
 
+    def test_direct_link_and_embed_not_duplicated_on_reread_after_restart(self):
+        # seen を index から復元し直して読み直しても（frozen 後の再実行・再起動）、
+        # 直リンク・埋め込みの item が重複しないこと
+        m = fake_msg(1, filename="note.txt", content="see https://img.example/a.jpg?x=1).")
+        m.embeds = [SimpleNamespace(
+            image=None, video=None,
+            thumbnail=SimpleNamespace(url="https://img.example/t.png"))]
+        ch = FakeChannel(12, "general", [m])
+        calls = []
+
+        async def dl(url, dest):
+            calls.append(url)
+            dest.write_bytes(b"ok")
+
+        items, seen, state = [], set(), {}
+        self.run_scan(ch, state, items, seen, dl)
+        self.assertEqual(len(items), 2)
+        # 再起動相当: seen は index から復元、state は frozen で進んでいない想定
+        seen2 = g._seen_from_items(items)
+        self.run_scan(ch, {}, items, seen2, dl)
+        self.assertEqual(len(items), 2)          # 重複しない
+        self.assertEqual(len(calls), 2)          # 再取得もしない
+
+    def test_given_up_item_recovers_when_file_exists(self):
+        # 諦め済み（失敗上限）でもファイルが存在すれば item を復旧すること
+        import hashlib
+        ch = FakeChannel(13, "general", [fake_msg(1)])
+        name = hashlib.sha1(b"1:a.png").hexdigest()[:12] + ".png"
+        dest = g.MEDIA / "general" / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"ok")
+        calls = []
+
+        async def dl(url, dest_):
+            calls.append(url)
+            dest_.write_bytes(b"ok")
+
+        items, seen = [], set()
+        state = {"__fail__:1:a.png": str(g.MAX_TRANSIENT_FAILURES)}
+        self.assertFalse(self.run_scan(ch, state, items, seen, dl))
+        self.assertEqual(len(items), 1)
+        self.assertEqual(calls, [])              # ダウンロードはしない
+        self.assertNotIn("__fail__:1:a.png", state)  # 失敗回数は消える
+        self.assertEqual(state["13"], "1")
+
     def test_full_message_text_is_used_for_source_urls(self):
         long_text = "a" * 500 + " https://x.com/someone/status/1"
         ch = FakeChannel(10, "x", [fake_msg(1, content=long_text)])
